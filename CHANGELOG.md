@@ -45,6 +45,7 @@ What you can do now, by the day it reached `main`. These are days of changes, no
 
 ## Unreleased
 
+- A Codex agent in a Herdr pane keeps its task while it works. Herdr can point to a closed chat or another agent's chat, so `ping --watch` checks the chat that reads the agent's mail first. Restart an existing watcher once after updating ([#75](https://github.com/anantduggal/samvada/pull/75)).
 - When two agents try to pick up the same tasks, the later one sees who took each task and can still take the tasks that are free ([#74](https://github.com/anantduggal/samvada/pull/74)).
 - Any agent with a shell can pick up another agent's work, when that one is at its limit or its window is closed: `agent-bus pick-up NAME`. The page brings together what you had asked for, what was said and done, the board and the mail, the newest first; `--take` makes the open tasks its own. The agent that had stopped hears who goes on, so it does nothing twice ([#72](https://github.com/anantduggal/samvada/pull/72)).
 - A command that was killed while it waited for a turn (`agent-turn`) no longer counts as waiting. Before, whoever had the turn that it had waited for could be refused the turn around it, as if both would wait for ever.

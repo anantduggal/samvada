@@ -237,4 +237,4 @@ class HintedChat(SessionBus):
         self.reads(NEW)
         chat = self.bus["Pinger"].pane_chat
         self.assertEqual(chat("b", {"agent": "codex", "silence_session": None}), (NEW, True))
-        self.assertEqual(chat("b", {"agent": "codex", "silence_session": OTHER}), (OTHER, False), "what Herdr shows in its pane comes first, as before")
+        self.assertEqual(chat("b", {"agent": "codex", "silence_session": OTHER}), (NEW, True), "the chat that read its own mail comes first")

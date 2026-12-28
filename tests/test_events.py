@@ -154,6 +154,8 @@ class After(Events):
         self.update("T4", "--after", "T1,T2,T1")
         self.assertEqual((self.status("T4"), self.news()), (["blocked"], {"a": ["task T4 waits for T1, T2"]}))
         self.assertEqual(self.run_bus("task", "update", "T4", "--after", "T1,T2", "--from", "lead").returncode, 1, "nothing to update")
+        self.update("T4", "--after", "T2")
+        self.assertEqual((self.status("T4"), self.news()), (["blocked"], {"a": ["task T4 waits for T2"]}))
         self.update("T4", "--after", "none")
         self.assertEqual((self.status("T4"), self.news()), (["open"], {"a": ["task T4 open"]}))
         self.update("T3", "--status", "done")

@@ -5494,7 +5494,14 @@ class Pinger:
         shown = seen.get("silence_session") or ""
         if not isinstance(shown, str) or not SESSION_ID.fullmatch(shown):
             shown = ""
-        other = shown or hinted_chat(name)
+        if hint := hinted_chat(name):  # its own log shows that it is this agent's; what Herdr names is a guess
+            shown = ""
+        elif shown:
+            sure = False  # only an open chat that does not read exclusively for others can be working in this pane
+            with contextlib.suppress(*NO_ANSWER):
+                sure = chat_writer(session_file("codex", shown)) is not None and name in (readers_in(shown)[0] or {name})
+            shown = shown if sure else ""
+        other = hint or shown
         if not sid:
             return other, not shown
         # After /new Herdr may still name the closed chat. Only a different chat can replace it.
