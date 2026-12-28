@@ -45,7 +45,7 @@ What you can do now, by the day it reached `main`. These are days of changes, no
 
 ## Unreleased
 
-- Give a task and its instructions to a group with `task add --owner GROUP --brief FILE`. The first free agent can take it with `task next`, and the pinger offers work to agents that stay idle.
+- Give a task and its instructions to a group with `task add --owner GROUP --brief FILE`. The first free agent can take it with `task next`, and the pinger offers work to agents that stay idle ([#76](https://github.com/anantduggal/samvada/pull/76)).
 - A Codex agent in a Herdr pane keeps its task while it works. Herdr can point to a closed chat or another agent's chat, so `ping --watch` checks the chat that reads the agent's mail first. Restart an existing watcher once after updating ([#75](https://github.com/anantduggal/samvada/pull/75)).
 - When two agents try to pick up the same tasks, the later one sees who took each task and can still take the tasks that are free ([#74](https://github.com/anantduggal/samvada/pull/74)).
 - Any agent with a shell can pick up another agent's work, when that one is at its limit or its window is closed: `agent-bus pick-up NAME`. The page brings together what you had asked for, what was said and done, the board and the mail, the newest first; `--take` makes the open tasks its own. The agent that had stopped hears who goes on, so it does nothing twice ([#72](https://github.com/anantduggal/samvada/pull/72)).
