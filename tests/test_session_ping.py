@@ -3,10 +3,13 @@ import contextlib
 import io
 import json
 import os
+import sys
 import time
 from unittest.mock import Mock, patch
 
+from harness import cases
 from test_activity import CLAUDE, CODEX, SessionBus
+from world import Shim
 
 
 NEW = CLAUDE.replace("1", "3")
@@ -16,6 +19,8 @@ class SessionPing(SessionBus):
     def setUp(self):
         super().setUp()
         self.clock = time.time()
+        self.suspended = 0
+        self.bus["sleep_clock"] = self.sleep_clock
         self.use(patch("time.time", lambda: self.clock))
         self.command("join", "lead", "--leads", "team")
         self.alerts = []
@@ -57,6 +62,126 @@ class SessionPing(SessionBus):
         self.assertEqual(mail.count("it has begun nothing"), 1)
         self.assertNotIn("agent-bus look", mail)
         self.assertIn("Run agent-bus now to check its work. Yours now,", mail)
+
+    def sleep_clock(self):
+        awake = round((self.clock - self.suspended) * 10**9)
+        asleep = self.suspended * 10**9
+        return awake, asleep, asleep
+
+    def ready_for_silence(self, kind):
+        self.begin("a" if kind == "closed" else "b")
+        if kind == "hung":
+            self.event("task_started", "working", self.bus["utc"](self.clock))
+            return self.bus["HUNG_S"], "it hangs in the middle of a turn"
+        if kind == "failed":
+            stamp = self.bus["utc"](self.clock)
+            self.event("task_started", "failed", stamp)
+            self.append("event_msg", {"type": "task_complete", "turn_id": "failed", "error": "no"}, stamp)
+            return self.bus["SILENT_S"], "every request to its model has failed"
+        if kind == "closed":
+            self.close_window(self.name)
+            return self.bus["PING_IDLE_S"], "its session closed"
+        self.three()
+        self.assertEqual(len(self.alerts), 3)
+        return self.bus["SILENT_S"], "it has begun nothing"
+
+    def after_sleep(self, kind, watcher):
+        seconds, reason = self.ready_for_silence(kind)
+        pinger = self.bus["Pinger"](self.name, False)
+        pinger.run()
+        for asleep, awake in ((596, 10), (1001, 2), (563, 0)):
+            self.clock += asleep
+            self.suspended += asleep
+            if watcher == "running":
+                pinger.run()
+            self.clock += awake
+        if watcher == "restarted":
+            pinger = self.bus["Pinger"](self.name, False)
+            pinger.run()
+        self.assertEqual(self.owner(), self.name, "sleep is not silence")
+        self.clock += seconds - 1
+        # A second restart must keep the time since the last wake.
+        pinger = self.bus["Pinger"](self.name, False)
+        pinger.run()
+        self.assertEqual(self.owner(), self.name, "short wakes do not count toward the full interval")
+        self.clock += 1
+        pinger.run()
+        self.assertEqual(self.owner(), "lead")
+        self.assertIn(reason, self.command("read", "--me", "lead"))
+
+    def late_look(self, kind):
+        seconds, reason = self.ready_for_silence(kind)
+        pinger = self.bus["Pinger"](self.name, False)
+        pinger.run()
+        self.clock += seconds + 20
+        pinger.run()
+        self.assertEqual(self.owner(), "lead")
+        self.assertIn(reason, self.command("read", "--me", "lead"))
+
+    def test_sleep_also_delays_a_repeated_handover(self):
+        self.ready_for_silence("failed")
+        self.look(601)
+        self.assertEqual(self.owner(), "lead")
+        self.command("task", "add", "--owner", self.name, "--pri", "P1", "--from", "lead", "--no-bell", "try again")
+        self.suspended += 2160
+        def owner():
+            return self.bus["board_load"]()["tasks"]["T2"]["owner"]
+        self.look(2160)
+        self.assertEqual(owner(), self.name)
+        self.look(599)
+        self.assertEqual(owner(), self.name)
+        self.look(1)
+        self.assertEqual(owner(), "lead")
+
+    def test_first_look_after_sleep_with_legacy_memory(self):
+        self.ready_for_silence("failed")
+        mem = self.root / self.name / "ping.json"
+        saved = json.loads(mem.read_text())
+        saved.pop("silence_clock", None)
+        mem.write_text(json.dumps(saved))
+        self.suspended += 2160
+        self.look(2160)
+        self.assertEqual(self.owner(), self.name)
+        self.look(600)
+        self.assertEqual(self.owner(), "lead")
+
+    def test_mac_clock_rate_adjustment_does_not_restart_silence(self):
+        start = self.clock
+        awake_id, elapsed_id, adjusted_id = 8, 4, 6
+
+        def clock_gettime_ns(clock_id):
+            seconds = self.clock - start
+            awake = round((3600 + seconds) * 10**9)
+            if clock_id == awake_id:
+                return awake
+            elapsed = awake + 2160 * 10**9
+            if clock_id == adjusted_id:
+                elapsed += round(seconds * 10_000)
+            return elapsed
+
+        with patch.dict(self.bus, sleep_clock=self.native_sleep_clock, sys=Shim(sys, platform="darwin"),
+                        time=Shim(time, CLOCK_UPTIME_RAW=awake_id, CLOCK_MONOTONIC_RAW=elapsed_id,
+                                  CLOCK_MONOTONIC=adjusted_id, clock_gettime_ns=clock_gettime_ns)):
+            interval, reason = self.ready_for_silence("hung")
+            self.look(0)
+            for _ in range(18):
+                self.look(interval // 18)
+            self.assertEqual(self.owner(), "lead")
+            self.assertIn(reason, self.command("read", "--me", "lead"))
+
+    def test_clock_read_delay_does_not_invent_a_second_sleep(self):
+        second = 10**9
+        samples = iter([
+            (100 * second, 0, 0),
+            (120 * second, 2150 * second, 2170 * second),
+            (140 * second, 2150 * second, 2150 * second),
+        ])
+        memory = {}
+        with patch.dict(self.bus, sleep_clock=lambda: next(samples)):
+            awake = self.bus["time_awake_since_sleep"]
+            self.assertEqual(awake(memory), float("inf"))
+            self.assertEqual(awake(memory), 0)
+            self.assertEqual(awake(memory), 20)
 
     def test_claude_wait_gets_reminders_then_hands_over(self):
         self.background_wait()
@@ -622,3 +747,13 @@ class SessionPing(SessionBus):
         self.name = "builder"
         self.assertIn("skip: herdr did not answer", self.look(0))
         self.assertFalse((self.root / self.name / "ping.json").exists())
+
+
+SILENCE_KINDS = ("hung", "failed", "reminded", "closed")
+cases(SessionPing, "sleep_restarts_silence", SessionPing.after_sleep, {
+    f"{watcher}_{kind}": (kind, watcher)
+    for watcher in ("running", "restarted") for kind in SILENCE_KINDS
+})
+cases(SessionPing, "late_look_preserves_silence", SessionPing.late_look, {
+    kind: (kind,) for kind in SILENCE_KINDS
+})

@@ -24,6 +24,8 @@ class SessionBus(unittest.TestCase):
         self.root = Path(folder.name)
         self.use(patch.dict(os.environ, {"HOME": folder.name, "AGENT_BUS_ROOT": folder.name, "PATH": ""}, clear=True))
         self.bus = runpy.run_path(str(TOOL))["cmd_now"].__globals__
+        self.native_sleep_clock = self.bus.get("sleep_clock")
+        self.bus["sleep_clock"] = lambda: (0, 0, 0)  # these simulated sessions run on a computer that has never slept
         self.parser = self.bus["build_parser"]()
         self.processes = {11: (1, "claude", "start"), 12: (11, "caffeinate", "start"), 22: (1, "/app/codex", "Wed Dec 9 12:00:00 2026")}
         self.snapshot = self.bus.get("process_tree")

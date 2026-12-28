@@ -173,6 +173,7 @@ class World:
         self.broken = []  # the commands that ended in an error nobody wrote: (args, error)
         self.loader = loader(self)
         self.time = Shim(time, time=lambda: self.now, monotonic=lambda: self.now, sleep=self.sleep, strftime=self.strftime,
+                         clock_gettime_ns=lambda clock: round(self.now * 10**9),
                          gmtime=lambda at=None: time.gmtime(self.now if at is None else at),
                          localtime=lambda at=None: time.localtime(self.now if at is None else at))
 

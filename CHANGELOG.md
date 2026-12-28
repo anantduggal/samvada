@@ -45,6 +45,7 @@ What you can do now, by the day it reached `main`. These are days of changes, no
 
 ## Unreleased
 
+- After your computer wakes, agents keep their tasks until the usual time to answer has passed while the computer is awake.
 - Give a task and its instructions to a group with `task add --owner GROUP --brief FILE`. The first free agent can take it with `task next`, and the pinger offers work to agents that stay idle ([#76](https://github.com/anantduggal/samvada/pull/76)).
 - A Codex agent in a Herdr pane keeps its task while it works. Herdr can point to a closed chat or another agent's chat, so `ping --watch` checks the chat that reads the agent's mail first. Restart an existing watcher once after updating ([#75](https://github.com/anantduggal/samvada/pull/75)).
 - When two agents try to pick up the same tasks, the later one sees who took each task and can still take the tasks that are free ([#74](https://github.com/anantduggal/samvada/pull/74)).
