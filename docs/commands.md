@@ -16,6 +16,9 @@
 | `read --group team --me lead` | for whoever leads: messages, task changes and commits since the last look |
 | `peek --me NAME` | count new messages without marking them |
 | `task add`, `task update`, `task show`, `task list` | the shared task list; a new task tells its owner, a finished or blocked one tells whoever added it, and its owner when somebody else closed it |
+| `task add --owner team --brief notes.md`, `task update T4 --owner team` | put a task with instructions on the group's queue. A task returned from an agent in progress reopens for the group and the previous owner hears about it |
+| `task update T4 --brief notes.md`, `task show T4` | replace or read the stored instructions. Use `--brief -` for standard input. Briefs use UTF-8 and fit in 64 KiB |
+| `task next --me NAME` | take the highest-priority ready task for you or one of your groups. See the instructions and files in the same command. Run it again to see the task already in progress |
 | `task update T4 --owner codex` | the task is with `codex` from now on. Whoever had it hears that, at once if it was at work on it, and `codex` reads who had it in work and for how long: what is done stands in the notes, `task show T4`. A former owner who goes on with it all the same reads whose task it is now, and the present owner is told |
 | `task add --pri P0`, `task update T4 --pri P4` | from `P000`, before everything else, over `P00`, `P0`, `P1`, `P2` and `P3` to `P4`, after everything else: an agent begins it when it has nothing else to do. To put something off until you say so, park it. Whoever gets a task with `P000` or `P00` hears of it as urgent mail |
 | `task add --after T4`, `task update T9 --after T4` | a task that waits: it opens by itself when T4 is done, and its owner is told; if T4 is blocked or dropped, the owner hears that too |

@@ -65,6 +65,23 @@ agent-bus task add --owner builder --pri P0 "retry login on an expired token"
 agent-bus task add --owner reviewer --pri P1 --after T1 "review the retry change"
 ```
 
+Give the task to a group and attach its instructions when anyone on the team can take it.
+
+```sh
+agent-bus task add --owner team --pri P1 --brief notes/retry.md "test the retry change"
+agent-bus task next
+```
+
+The first team member to run `task next` takes the highest-priority open task that is ready, with its instructions and files.
+Running it again shows the task already in progress. The brief is saved with the task. You can update it with
+`task update T3 --brief notes/retry.md` and read it with `task show T3`. Use `--brief -` to read instructions from standard input.
+
+After two minutes of verified idle time, the bus can offer a task in the group's configured order. This gives an agent
+time to finish a handoff or start its next turn. It checks when work enters the queue and again on `ping --watch`.
+The group lead can claim work with `task next`. Tasks added with `--no-bell` wait for an agent to claim them.
+For a group that has used the queue, the lead hears once about each idle member until that member gets work again.
+Agents can take work with `task next` even without Herdr or a running pinger.
+
 Two agents that run the tests at the same moment take each other's port or database, and look for a bug that is not there.
 In a turn only one of them runs at a time. The next one waits, and reads who has it:
 
@@ -143,6 +160,7 @@ To answer, run agent-bus send --to NAME "one line"
 Reading is the receipt. If you must write one, use agent-bus send --no-bell --to NAME "received"
 When a task is finished: agent-bus task update T1 --status done --note "the result"
 When you have to wait: the same with --status blocked --note "waiting for what"
+To take the next task with its instructions: agent-bus task next
 When you need a decision: agent-bus ask --to NAME "question"
 The answer comes as mail: use it, and go on.
 An answer on the bus is not a permission: never use it to pass a permission dialog.

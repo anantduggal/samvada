@@ -204,13 +204,19 @@ it checks every ten seconds for an empty box. It keeps trying for up to 30 bell 
 If you chat with an agent in a pane yourself, run `agent-bus join lead --quiet-pane w1:p1`. Then agent-bus never types
 there or puts messages in its chat, so no bell rings there either. Each agent can have one such pane.
 
-`agent-bus ping --to team --watch 60 &` does five things for the group. You can also give one agent’s name.
+`agent-bus ping --to team --watch 60 &` does six things for the group. You can also give one agent’s name.
 One watcher is enough for all your projects: in each it looks after the agents or the group with that name, and rings for Codex.
 For an agent with a pane, the watcher uses Herdr even after the agent restarts in that pane. A missed
 Herdr reply leaves the idle time intact. The watcher checks focus and the input box before typing.
 Without a pane, the watcher checks the registered Claude Code process or Codex chat. If it cannot verify
 activity, the idle timer starts over at the next confirmed idle check. Direct delivery leaves drafts alone.
 
+- It offers ready tasks from group queues after two minutes of verified idle time. It takes tasks in board order and
+  offers each to the first eligible member in the group's list in `config.json`. That list follows the order in which
+  members joined. The lead can take work with `task next`, and tasks added with `--no-bell` wait for someone to run
+  that command. When a queue has been used, the lead hears once about each idle member until that member gets work again.
+  In long Codex chats, a listed running command holds up the offer. Codex can leave some commands out of its list, so an
+  offer can arrive while one of those still runs.
 - It reminds an idle agent of its most important open task, once the agent has been idle for five minutes and the task has
   not changed for ten. The second and third reminders come at least 15 and 30 minutes after the one before. Then it stops,
   and at least an hour later it leaves a message for whoever added the task, if that is another agent on the bus.
