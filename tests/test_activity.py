@@ -485,7 +485,6 @@ class Activity(SessionBus):
         row = self.joined_pane()
         with self.bus["local_change"]("local.json") as local:
             del local["codex"]["b"]
-        self.bus["writers"] = lambda path: []
         self.bus["ring_codex"] = lambda *args: self.fail("queued for a chat that never joined")
         return row
 
@@ -513,7 +512,7 @@ class Activity(SessionBus):
         self.check_look(CODEX)
         with patch.dict(self.bus, writers=Mock(side_effect=OSError)):
             self.check_look(CODEX)
-        self.bus["writers"] = lambda path: []
+        self.bus["writers"] = lambda path: ["22"] if Path(path) == self.log else []
         self.check_look(CODEX.replace("2", "4"))
 
     def test_pane_only_hang_goes_to_the_lead(self):

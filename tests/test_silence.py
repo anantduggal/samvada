@@ -1,7 +1,9 @@
 """Stories of a session over time, told by the file that its program keeps: the clock is moved on, and the pinger looks. The rows have the
 shape of real failed requests of Codex and of Claude Code."""
 import json
+import subprocess
 import time
+from unittest.mock import patch
 
 from harness import Bus, cases
 from world import Held
@@ -255,6 +257,54 @@ class Silence(Bus):
         self.look(11000)
         self.assertEqual(len(self.reports()), 2, "and hangs again")
 
+    def stale_pane_chat(self, verified, timeout=False):
+        self.ok("task", "add", "--owner", "a", "--from", "boss", "--pri", "P0", "the work", "--no-bell")
+        old = self.chat
+        self.turn(-4000, "reasoning")
+        self.add(json.dumps({"timestamp": "2026-12-01T00:00:00.000Z", "type": "event_msg",
+                             "payload": {"type": "task_started", "turn_id": "last"}}) + "\n")
+        self.held.close()
+        self.chat = old.with_name(f"rollout-x-{TWO}.jsonl")
+        self.held = self.chat.open("a")
+        self.addCleanup(self.held.close)
+        self.forget_codex_registration()
+        if verified:
+            self.codex_event(-3000, "item_completed", item={"type": "CommandExecution", "exit_code": 0,
+                             "command": ["/bin/zsh", "-lc", "agent-bus read --me a"]})
+            (self.root / "a/chat").write_text(TWO)
+        self.shows("working")
+        for t in (10, 700, 1400, 2100, 2800):
+            self.turn(t - 5, "reasoning")
+            if timeout and t == 1400:
+                with patch.object(self.world, "file_users", side_effect=subprocess.TimeoutExpired("lsof", 10)):
+                    self.look(t)
+            else:
+                self.look(t)
+        self.assertEqual(self.task("T1")["owner"], "a")
+        self.assertEqual(self.handed(), [])
+
+    def forget_codex_registration(self):
+        local = self.dir / "home/.config/agent-bus/local.json"
+        registrations = json.loads(local.read_text())
+        for part in registrations.values():
+            part.get("codex", {}).pop("a", None)
+        local.write_text(json.dumps(registrations))
+
+    def codex_event(self, offset, kind, **fields):
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.start + offset))
+        self.add(json.dumps({"timestamp": at, "type": "event_msg", "payload": {"type": kind, **fields}}) + "\n")
+
+    def test_another_agents_open_chat_cannot_take_away_work(self):
+        self.ok("task", "add", "--owner", "a", "--from", "boss", "--pri", "P0", "the work", "--no-bell")
+        self.forget_codex_registration()
+        self.codex_event(-3000, "item_completed", item={"type": "CommandExecution", "exit_code": 0,
+                         "command": ["/bin/zsh", "-lc", "agent-bus read --me b"]})
+        self.codex_event(-2900, "task_started", turn_id="last")
+        self.shows("working")
+        self.look(10, 700, 1400)
+        self.assertEqual(self.task("T1")["owner"], "a")
+        self.assertEqual(self.handed(), [])
+
     def test_an_old_compaction_summary_does_not_take_recent_work_away(self):
         self.session("claude")
         self.ok("task", "add", "--owner", "a", "--pri", "P1", "--from", "b", "--no-bell", "the work")
@@ -477,6 +527,8 @@ class Silence(Bus):
 
 cases(Silence, "a_refusing_model_is_reported_once", Silence.refuses, {"claude": ("claude",), "codex": ("codex",)})
 cases(Silence, "a_hung_agent_gives_its_work_away", Silence.hangs, {"claude": ("claude",), "codex": ("codex",)})
+cases(Silence, "a_closed_pane_chat_cannot_take_away_work", Silence.stale_pane_chat,
+      {"verified": (True,), "unknown": (False,), "timeout": (True, True)})
 cases(Silence, "a_long_command_is_no_hang", Silence.runs_long, {"claude": ("claude",), "codex": ("codex",)})
 cases(Silence, "a_stopped_program_hangs_also_in_a_command", Silence.stopped, {"claude": ("claude",), "codex": ("codex",)})
 cases(Silence, "an_answer_ends_it", Silence.answered,
