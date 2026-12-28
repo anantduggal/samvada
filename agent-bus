@@ -217,6 +217,7 @@ OWN = ROOT  # that of whoever runs this command: it may write to another one
 PROJECT_BUS = re.compile(r"@[A-Za-z0-9._-]+-[0-9a-f]{12}")  # the folder of a project's bus, in HOME_BUS; no agent can be called so
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # UTC; sorts as text
 MAX_TEXT = 1500
+MAX_LETTER_TEXT = MAX_TEXT + MAX_TEXT // 10
 MAX_BRIEF = 64 * 1024  # a brief is kept on the board, which every command reads
 MAX_TITLE = 300
 PRIORITIES = ("P000", "P00", "P0", "P1", "P2", "P3", "P4")
@@ -1007,13 +1008,19 @@ def this_command() -> str:
 
 # ---- inbox -----------------------------------------------------------------------------------------------------------
 
-def one_line(text: str, limit: int) -> str:
+def one_line(text: str, limit: int, *, maximum: int | None = None) -> str:
     text = " ".join(text.split())
     if not text:
         sys.exit("empty text")
-    if len(text) > limit:
+    if maximum is not None and len(text) > maximum:
+        sys.exit(f"text is {len(text) - limit} characters too many; keep it to {limit:,}: write detail to a file and send its path")
+    if maximum is None and len(text) > limit:
         sys.exit(f"text is {len(text)} chars; keep it under {limit}: write detail to a file and send its path")
     return text
+
+
+def letter_text(text: str) -> str:
+    return one_line(text, MAX_TEXT, maximum=MAX_LETTER_TEXT)
 
 
 def read_text(words: list[str]) -> str:
@@ -2780,7 +2787,7 @@ def is_gone(pid: object) -> bool:
 
 
 def cmd_send(args) -> None:
-    text = one_line(read_text(args.text), MAX_TEXT)
+    text = letter_text(read_text(args.text))
     signed, sender, by = who_signs(args.sender)
     # A misspelled name in a group stops here, before any delivery.
     here, there = split_addresses(args.to)
@@ -3469,7 +3476,7 @@ def cmd_task_update(args) -> str | None:
             relinked = set_with(task, args.partner, board["tasks"])
             if relinked:
                 changes.append(f"with {', '.join(linked(task)) or 'nobody'}")
-        note = one_line(args.note, MAX_TEXT) if args.note else ""
+        note = letter_text(args.note) if args.note else ""
         if note:
             changes.append(note)
         if changes and word:
@@ -3661,7 +3668,8 @@ def question_change(questions: dict, qid: str, **new) -> dict:
     return q
 
 
-def new_question(sender: str, to: str, text: str, pane: str | None = None, dialog: list | None = None, short: str = "") -> dict | None:
+def new_question(sender: str, to: str, text: str, pane: str | None = None, dialog: list | None = None, short: str = "",
+                 *, attribution: str = "") -> dict | None:
     """Record a question. One dialog is one question, however many pingers or passes see it, also after a --close by hand."""
     with local_change("questions.json") as questions:
         if dialog and any(q["dialog"] == dialog for q in questions.values()):
@@ -3670,7 +3678,8 @@ def new_question(sender: str, to: str, text: str, pane: str | None = None, dialo
         for q in list(questions.values()):
             if q["state"] in ("used", "closed") and not q["dialog"] and time.time() - seconds(q["updated"]) > FORGET_S:
                 del questions[q["id"]]
-        questions[qid] = {"id": qid, "from": sender, "to": to, "text": text, "short": short, "pane": pane, "dialog": dialog, "state": "raised",
+        questions[qid] = {"id": qid, "from": sender, "to": to, "text": attribution + text, "short": short, "pane": pane, "dialog": dialog, "state": "raised",
+                          **({"attribution": attribution} if attribution else {}),
                           "answer": "", "created": utc(), "updated": utc(), "told": time.time(), "times": 1, **written_in(sender)}
         return questions[qid]
 
@@ -3684,7 +3693,10 @@ def question_message(q: dict) -> dict:
             how += f". More of its text: agent-bus question {q['id']}"
     else:
         how = f'answer with: agent-bus answer {q["id"]} --from {q["to"]} "..."'
-    return {"to": q["to"], "sender": q["from"], "topic": q["id"], "text": f"question {q['id']} ({how}): {clip(q['short'] or q['text'], 1200)}",
+    body = q["short"] or q["text"]
+    attribution = q.get("attribution", "") if not q["short"] else ""
+    body = attribution + clip(body.removeprefix(attribution), MAX_LETTER_TEXT)
+    return {"to": q["to"], "sender": q["from"], "topic": q["id"], "text": f"question {q['id']} ({how}): {body}",
             "project": q.get("project")}
 
 
@@ -3711,14 +3723,14 @@ def cmd_ask(args) -> None:
     known_agent(to, signed)
     if to == signed:
         sys.exit("you cannot ask yourself")
-    text = one_line(by + read_text(args.text), 1200)
+    text = letter_text(read_text(args.text))
     if args.options:
-        text = one_line(f"{text} [{' | '.join(x.strip() for x in args.options.split('|'))}]", 1200)
+        text = letter_text(f"{text} [{' | '.join(x.strip() for x in args.options.split('|'))}]")
     try:
-        q = new_question(sender, to, text)
+        q = new_question(sender, to, text, attribution=by)
     except PermissionError:  # in a sandbox: the question still arrives, but nobody can keep it open
         print("asked as plain mail: this shell cannot write to the list of questions, so it will not be repeated")
-        deliver_each([{"to": to, "sender": sender, "text": f"question, answer with agent-bus send --to {sender}: {text}"}])
+        deliver_each([{"to": to, "sender": sender, "text": f"question, answer with agent-bus send --to {sender}: {by}{text}"}])
         return
     print(f"asked {q['id']}; go on with other work, the answer comes as mail")
     deliver_each([{**question_message(q), "direct": True}])
@@ -3864,7 +3876,7 @@ def answer_dialog(q: dict, sender: str, text: str, close: bool) -> None:
 
 def cmd_answer(args) -> None:
     _, sender, by = who_signs(args.sender)
-    text = one_line(by + read_text(args.text), 1200)
+    text = by + letter_text(read_text(args.text))
     q = read_local("questions.json").get(args.id)
     if q and q["dialog"] and q["state"] in UNANSWERED:
         return answer_dialog(q, sender, text, args.close)
@@ -4057,7 +4069,7 @@ class StuckWatch:
                 if any(r.get("topic") == q["id"] for r in unread(message["to"])):  # still in the inbox: no second copy
                     said = ring(message["to"], False)
                 else:
-                    said = deliver(**{**message, "text": f"still open: {message['text']}"[:MAX_TEXT]})
+                    said = deliver(**{**message, "text": f"still open: {message['text']}"})
                 out.append((message["to"], f"RAISED: {q['id']} again: {said}"))
             except Exception as e:
                 out.append((message["to"], f"FAILED to repeat {q['id']}: {type(e).__name__}: {e}"))
@@ -4335,7 +4347,8 @@ def cmd_publish(args) -> None:
     signed, sender, by = who_signs(args.sender)
     told: dict[str, list[str]] = {}  # name -> the events it follows
     commit = args.event == "commit"
-    text = one_line(read_text(args.text), MAX_TEXT)
+    supplied = read_text(args.text)
+    text = one_line(supplied, MAX_TEXT) if commit else letter_text(supplied)
     if commit:
         repo, sha, files = commit_paths(text)
         events = [f"path:{repo}/{f}" for f in files]

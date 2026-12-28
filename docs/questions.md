@@ -15,7 +15,7 @@ half-written prompt. Here a message goes to a file. In an agent's terminal, agen
 Esc, when `answer` closes a question or refuses a request for permission there.
 
 **Does it cost tokens?** The bus calls no model. Your agents spend tokens on running the commands and reading what they
-print. A message you send is at most 1,500 characters.
+print. Keep messages to 1,500 characters.
 
 **What is on my disk?** `~/.agent-bus` has a folder for each project, such as `@shop-1a2b3c4d5e6f`; a bus from before projects had
 their own lies in `~/.agent-bus` itself, until you [take it apart](commands.md#several-projects-on-one-bus-from-before). In it are a `config.json`, a `board.json` with the tasks, and one folder per agent with
