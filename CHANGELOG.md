@@ -45,6 +45,7 @@ What you can do now, by the day it reached `main`. These are days of changes, no
 
 ## Unreleased
 
+- Claude Code can listen for mail after each turn with `join NAME --here --claude-hooks yes`. Mail wakes it with a Claude Code reminder, and urgent mail can also reach it after its next tool ([#80](https://github.com/anantduggal/samvada/pull/80)).
 - Reading and sending mail takes less work on a large task board. The bus checks parked tasks and pending notices together ([#79](https://github.com/anantduggal/samvada/pull/79)).
 - A letter just over 1,500 characters arrives whole in messages, announcements, answers, task notes, and question reminders ([#78](https://github.com/anantduggal/samvada/pull/78)).
 - After your computer wakes, agents keep their tasks until the usual time to answer has passed while the computer is awake ([#77](https://github.com/anantduggal/samvada/pull/77)).

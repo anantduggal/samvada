@@ -1,5 +1,6 @@
 """Real board, inbox, registration and reminder decisions. No Herdr, no real CLI sessions."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -183,9 +184,115 @@ class SessionPing(SessionBus):
             self.assertEqual(awake(memory), 0)
             self.assertEqual(awake(memory), 20)
 
-    def test_claude_wait_gets_reminders_then_hands_over(self):
-        self.background_wait()
+    def test_claude_gets_reminders_then_hands_over(self):
         self.transfer("a")
+
+    def test_claude_does_not_count_one_unread_wait_reminder_twice(self):
+        self.background_wait()
+        self.begin("a")
+        self.three()
+        self.assertIn("still unread", self.look(901))
+        self.assertEqual(self.alerts, [])
+        self.assertEqual(self.bus["ping_memory"]("a")["tasks"]["T1"]["count"], 1)
+        self.assertEqual(sum("is your main task" in row["text"] for row in self.bus["unread"]("a")), 1)
+        self.assertEqual(self.owner(), "a")
+
+    def read_each_claude_reminder(self, waiting):
+        listener = self.background_wait() if waiting else None
+        self.begin("a")
+        for count, delay in enumerate((601, 901, 1801), start=1):
+            self.assertIn(f"PING {count} of 3", self.look(delay))
+            self.assertEqual(self.owner(), "a")
+            if listener:
+                listener.close()
+            self.assertEqual(self.command("read", "--me", "a").count("is your main task"), 1)
+            if waiting:
+                listener = self.background_wait()
+            self.look(0)
+        self.look(601)
+        self.assertEqual(self.owner(), "a")
+        self.assertIn("TOLD lead that T1 is stuck", self.look(3000))
+        self.assertEqual(self.owner(), "a")
+        self.assertIn("a is idle on T1 after 3 pings", self.command("read", "--me", "lead"))
+        self.assertEqual([name for name, _ in self.alerts], [] if waiting else ["a"] * 3)
+
+    def test_claude_that_reads_each_wait_reminder_keeps_its_task(self):
+        self.read_each_claude_reminder(waiting=True)
+
+    def test_claude_that_reads_each_direct_reminder_keeps_its_task(self):
+        self.read_each_claude_reminder(waiting=False)
+
+    def test_a_terminal_wait_does_not_count_as_a_claude_delivery(self):
+        self.background_wait()
+        self.processes[14] = (1, "python", "start")
+        self.claude()
+        self.begin("a")
+        self.assertIn("PING 1 of 3 about T1: bell put in its session", self.look(601))
+        memory = self.bus["ping_memory"]("a")["tasks"]["T1"]
+        self.assertEqual((memory["count"], memory["bell"]), (1, "bell put in its session"))
+        self.assertEqual(len(self.bus["unread"]("a")), 1)
+        self.assertEqual([name for name, _ in self.alerts], ["a"])
+
+    def test_a_wait_that_exits_before_append_cannot_be_counted(self):
+        listener = self.background_wait()
+        self.begin("a")
+        append = self.bus["append_message"]
+        unavailable = Mock(side_effect=PermissionError)
+
+        def close_before_append(*args, **kwargs):
+            if kwargs.get("while_claude_waits"):
+                listener.close()
+            return append(*args, **kwargs)
+
+        with patch.dict(self.bus, append_message=close_before_append, put_line=unavailable):
+            self.assertIn("skip:", self.look(601))
+        unavailable.assert_called_once()
+        self.assertEqual(self.bus["ping_memory"]("a")["tasks"]["T1"]["count"], 0)
+        self.assertEqual(len(self.bus["unread"]("a")), 1)
+        self.assertEqual(self.owner(), "a")
+
+    def leave_claude_reminders_unread(self, starts_waiting):
+        listener = self.background_wait() if starts_waiting else None
+        self.begin("a")
+        self.assertIn("PING 1 of 3", self.look(601))
+        if listener:
+            listener.close()
+            self.claude()
+        self.assertIn("PING 2 of 3", self.look(901))
+        self.assertIn("PING 3 of 3", self.look(1801))
+        self.assertEqual([recipient for recipient, _ in self.alerts], ["a"] * (2 if starts_waiting else 3))
+        self.assertEqual(len(self.bus["unread"]("a")), 1)
+        self.assertIn("TOLD lead that a does not answer", self.look(601))
+        self.assertEqual(self.owner(), "lead")
+
+    def test_an_unread_reminder_rings_again_after_the_wait_ends(self):
+        self.leave_claude_reminders_unread(starts_waiting=True)
+
+    def test_unread_direct_reminders_hand_the_task_to_the_lead(self):
+        self.leave_claude_reminders_unread(starts_waiting=False)
+
+    def test_claude_hook_counts_only_reminders_it_takes(self):
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": CLAUDE}):
+            self.command("join", "a", "--here", "--claude-hooks", "yes")
+        with patch("sys.stdin", io.StringIO(json.dumps({"session_id": CLAUDE, "hook_event_name": "PostToolUse"}))):
+            self.bus["cmd_claude_mail"](self.parser.parse_args(["wait", "--claude-hook"]))
+        listener = self.bus["hook_lock"]("a", CLAUDE).open("w")
+        self.addCleanup(listener.close)
+        fcntl.flock(listener, fcntl.LOCK_EX)
+        self.begin("a")
+        self.three()
+        self.assertEqual(self.bus["ping_memory"]("a")["tasks"]["T1"]["count"], 0)
+        self.assertEqual(self.owner(), "a")
+        for count, delay in enumerate((901, 1801, 601), start=1):
+            self.assertIn("1 unread for a", self.bus["claude_mail_notice"]("a", CLAUDE, urgent=False))
+            self.assertEqual(self.bus["claude_mail_notice"]("a", CLAUDE, urgent=False), "")
+            self.look(0)
+            self.assertEqual(self.bus["ping_memory"]("a")["tasks"]["T1"]["count"], count)
+            self.assertEqual(self.owner(), "a")
+            self.look(delay)
+        self.assertEqual(self.owner(), "lead")
+        self.assertEqual(self.alerts, [])
+        self.assertEqual(sum("is your main task" in row["text"] for row in self.bus["unread"]("a")), 1)
 
     def test_codex_gets_reminders_then_hands_over(self):
         self.transfer("b")

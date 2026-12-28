@@ -1,5 +1,6 @@
 """A person closes the windows of the agents and opens them again: who has which name, and whom does mail reach?"""
 import contextlib
+import io
 import json
 import os
 import shutil
@@ -128,6 +129,21 @@ class Shop(Bus):
 
 
 class NameBack(Shop):
+    def test_claude_startup_hook_restores_a_name_before_any_new_turn(self):
+        old = Window(self, 1)
+        old.says("join the bus")
+        self.assertIn("Claude Code listens", old.run("join", "lead", "--here", "--claude-hooks", "yes")[0])
+        old.close()
+        new = Window(self, 2)
+        hook = self.begin("wait", "--claude-hook", env={"CLAUDE_CODE_SESSION_ID": sid(new.chat)}, stdin=io.StringIO(json.dumps({
+            "session_id": sid(new.chat), "hook_event_name": "SessionStart", "source": "startup"})))
+        self.later()
+        self.assertIn("its hook", self.mail("lead", "first mail in the new session"))
+        out, err = hook.communicate(timeout=3)
+        self.assertEqual((hook.returncode, out), (2, ""))
+        self.assertIn("1 unread for lead", err)
+        self.assertEqual(new.got, [])
+
     def two(self):
         """lead and helper at work in one folder."""
         return Window(self, 1).join("lead"), Window(self, 2).join("helper")

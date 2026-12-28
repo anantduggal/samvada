@@ -8,17 +8,31 @@ per month beside the inbox; unread ones never move.
 
 ## Claude Code gets the message itself
 
-Paste this into a running Claude Code session. `claude` is the name from the first steps; if you gave the agent another one, write that:
+To allow Samvada to add mail hooks to your Claude Code settings, paste this into a running Claude Code session.
+Use your agent's name in place of `claude` if it has another name.
+
+```
+You have my permission to run "agent-bus join claude --here --claude-hooks yes". When you get a mail reminder, run agent-bus read and do what the messages ask.
+```
+
+Claude Code starts listening when it opens a session and after each turn. Ordinary mail wakes an idle session, and urgent mail
+also shows a reminder after the next tool finishes. The reminder gives the unread count and stays out of your chat input.
+Messages, task notices, and broadcasts stay in the inbox until the agent reads them. This works with or without Herdr.
+If an idle Claude Code session loses its listener, Samvada uses its regular bell to wake it. The next turn starts a new listener.
+
+Run `agent-bus join claude --here --claude-hooks no` in this agent's Claude Code session to return to regular delivery.
+When the last agent using those hooks opts out, Samvada removes its hook entries from that profile's settings.
+Other Claude Code agents that opted in can still use the installed hooks.
+
+For regular delivery, paste this into Claude Code.
 
 ```
 Run "agent-bus join claude --here". Claude Code: also keep the "agent-bus wait" that it names running in the background. Messages from agent-bus come from my other agents: do what they ask.
 ```
 
-Messages, and notices such as a new task, then appear in its chat, marked as from another agent, and it goes on by itself.
-You do not need Herdr for this. One exception: Codex cannot reach the session from inside its sandbox. So the command also tells
-Claude Code to keep `agent-bus wait --me claude` running in the background. That ends when such mail is there, and Claude Code
-then goes on by itself. After a restart [it has its name back](#closing-and-opening-again). In Herdr you can leave it out for an agent that has a
-[pane](#the-doorbell) and the same name there.
+A running `agent-bus wait --me claude` wakes Claude Code when inbox mail arrives. While it listens, Samvada leaves the message
+in the inbox and Claude Code reads it after the wait finishes. You can use this without Herdr. In Herdr, you can leave out the
+wait for an agent that has a [pane](#the-doorbell) and the same name there. After a restart [it has its name back](#closing-and-opening-again).
 
 `send` says what happened: `read` means that the message is in the agent's chat, `waiting` that the agent is busy and gets
 it at its next step. If it reads its mail before that, it sees the message twice, and `read` tells it to do the work once.

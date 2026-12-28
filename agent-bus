@@ -5,7 +5,7 @@
 Set up
   agent-bus init                                  make the bus of this project, with an empty config.json; changes nothing that exists
   agent-bus join NAME [--pane P|none] [--group G] [--ping on|off] [--leads GROUP|none] [--quiet-pane P|none] [--here] [--take]
-                      [--bus PROJECT|own|shared]
+                      [--bus PROJECT|own|shared] [--claude-hooks yes|no]
         add an agent, or change one. --pane is its Herdr pane, where bells ring; without one it reads its mail when it
         looks. If Herdr has a name for the agent, NAME must be the same, or no bell rings. --ping off: never remind it
         (for the pane where a person chats). --leads GROUP: it is that group's orchestrator and gets its agents'
@@ -14,7 +14,8 @@ Set up
         Codex session; its mail then wakes that session, also without Herdr. --codex SESSION: the same for a Codex session, run
         outside its sandbox. --take: the name comes along from the window that has it, which is told. --bus PROJECT: work with the
         agents of that project, on their bus. Several projects on one bus from before: --bus own gives this one its own, with its
-        agents, mail and open tasks, --bus shared says that they are one team
+        agents, mail and open tasks, --bus shared says that they are one team. With your approval, --claude-hooks yes lets
+        Claude Code listen for mail itself after each turn. --claude-hooks no returns this agent to regular delivery.
 
 Pick up another agent's work
   agent-bus pick-up NAME [--me NAME] [--take] [--words] [--chat ID]
@@ -25,8 +26,8 @@ Pick up another agent's work
 Messages
   agent-bus send --to WHO [--from NAME] [--topic T] [--urgent] [--no-bell] TEXT|-
         WHO is an agent, a comma list, a group from the config or "all". A group or "all" skips the sender.
-        A Claude Code agent gets the message itself in its session, marked as from another agent, and send says whether it
-        was read; any other agent gets a bell that tells it to read its mail (in Codex, a line in its session).
+        Claude Code with mail hooks gets an unread reminder. With regular delivery it gets the message in its session, and
+        send says whether it was read. Other agents get a bell that tells them to read their mail (in Codex, a line in its session).
         --no-bell leaves the message for the next read without waking the agent or ending its wait.
         NAME@PROJECT is an agent of another project, such as codex@blog
   agent-bus broadcast [--from NAME] [--to all|GROUP] [--topic T] [--urgent] [--no-bell] TEXT|-   same as send --to all
@@ -263,6 +264,7 @@ LOOK_AGAIN_S = 600  # after a line was queued: was the mail read?
 WRITER_LOOK_S = 30  # how often the listener of a running command looks whether its Codex is still there
 MARK_LOOK_S = 2  # how often a late bell looks whether another took its place
 BOX_LOOK_S = 10  # check for a cleared draft without spending another bell attempt
+CLAUDE_HOOK_START_S = 2  # the idle status can precede its Stop command
 QUEUE_TRIES = 2  # a queued line that was not followed by a read is queued once more, not for ever
 # Said in full because an agent told only to read its mail may read it and stop.
 POST_ADVICE = "do what it asks, as your brief allows; answer on the bus only what needs an answer"
@@ -589,6 +591,9 @@ def cmd_join(args) -> None:
     if args.codex and not SESSION_ID.fullmatch(args.codex):
         sys.exit(f"{args.codex!r} is not the id of a Codex session (in it: echo $CODEX_THREAD_ID)")
     here, kind = (args.codex or claude or codex, "codex" if args.codex or not claude else "here") if args.here or args.codex else ("", "")
+    hook_choice = getattr(args, "claude_hooks", None)
+    if hook_choice and (kind != "here" or name == "none"):
+        sys.exit("--claude-hooks is for a named Claude Code session joining with --here")
     if here and name == "none":
         try:
             with local_change("local.json") as local:  # its name stays noted, for the next chat to get: see successors()
@@ -697,6 +702,13 @@ def cmd_join(args) -> None:
     if here:
         if barred and kind == "here":
             raise barred
+        if hook_choice:
+            set_claude_mail_consent(name, hook_choice == "yes")
+        if hook_choice == "yes" and (about := claude_sessions(session=here).get(here)):
+            mark_claude_mail_listener(name, about, pending=True)
+        if hook_choice == "no" and (flag := agent_path(name) / CLAUDE_URGENT).exists():
+            with locked(agent_dir(name) / "bell.lock"):
+                remove_file(flag)
         if barred:
             quiet = (f" --quiet-pane {args.quiet_pane}" if args.quiet_pane else "") + (f" --bus {args.bus}" if args.bus else "")
             sys.exit(f"{name} is on the bus, but this sandbox may not note its session, so nothing wakes it yet. {OUTSIDE} "
@@ -709,7 +721,11 @@ def cmd_join(args) -> None:
             print(f"Mail follows this chat because several chats can share one Codex process. After /new, run {this_command()} join {name} --here"
                   if any(CODEX.glob(f"sessions/*/*/*/*{here}.jsonl")) else "CHECK: Codex shows no session with this id, so mail may not wake it")
             print(f"For mail during long commands in a private window, review {this_command()} codex-hooks and install with --install.")
+        elif claude_mail_route(name):
+            print("Claude Code listens for mail after each turn. Urgent mail is announced after its next tool.")
         else:
+            if hook_choice is None:
+                print(f"With your user's approval, run {this_command()} join {name} --here --claude-hooks yes to let Claude Code listen for mail itself.")
             print(f"messages go straight into this Claude session, also without Herdr"
                   if here in claude_sessions() else "CHECK: Claude Code shows no running session with this id, so messages will not reach it")
             print(f"NOW start this in the background, for mail from Codex, whose sandbox keeps it out of here: {this_command()} wait --me {name}\n"
@@ -1127,13 +1143,15 @@ def has_mark(f, mark: str, position: object) -> bool:
     return any(token in line for line in f)
 
 
-def append_message(name: str, row: dict, once: str = "", position: object = None) -> int:
-    """Add one message to an agent's inbox; return its number, or 0 when a message with the mark `once` is there already."""
+def append_message(name: str, row: dict, once: str = "", position: object = None, *, while_claude_waits: str | None = None) -> int:
+    """Add a message and return its number, or zero if it is already there or needs a Claude wait that ended."""
     with locked_inbox(name, fcntl.LOCK_EX) as f:
         if once and has_mark(f, once, position):
             return 0
         before = cursor(name)
         n = go_to(name, f, before, mark=True) + sum(1 for line in f if line.strip()) + 1
+        if while_claude_waits is not None and not claude_session_waits(name, while_claude_waits):
+            return 0
         # The write comes last: whatever fails before it, nothing was sent.
         if before >= n:  # the inbox was deleted or cut: without this the new message would count as read
             set_cursor(name, n - 1)
@@ -1435,7 +1453,8 @@ class SentBell(str):
     """A fresh session delivery. Saved receipts keep only the words for the sender."""
 
 
-def ring(name: str, urgent: bool, held: int = 0, defer: bool = True, relay: bool = True, session_only: bool = False) -> str:
+def ring(name: str, urgent: bool, held: int = 0, defer: bool = True, relay: bool = True, session_only: bool = False,
+         repeat: bool = False, check_hook: bool = False) -> str:
     """Ring the agent's doorbell if it may ring now; else leave one deferred bell, unless `defer` is False. A shell that
     cannot reach Herdr (Codex's sandbox) leaves the bell to the pinger, unless `relay` is False."""
     agent = config()["agents"].get(name)
@@ -1447,7 +1466,7 @@ def ring(name: str, urgent: bool, held: int = 0, defer: bool = True, relay: bool
     with locked(agent_dir(name) / "bell.lock"):  # two senders at once must not both ring
         if session_only:
             agent = {**agent, "pane": None}  # this decision checked the session, never the contents of a pane
-        return ring_locked(name, agent, urgent, held, defer, relay)
+        return ring_locked(name, agent, urgent, held, defer, relay, repeat, check_hook)
 
 
 # ---- Codex app server: its existing local WebSocket, never a new server ----------------------------------------------
@@ -1920,7 +1939,26 @@ def bell_line(name: str, rows: list[dict]) -> str:
     return f"bus: {len(rows)} unread for {name} from {senders}. Run: {this_command()} read --me {name}{BELL_ADVICE}"
 
 
-def ring_locked(name: str, agent: dict, urgent: bool, held: int, defer: bool, relay: bool) -> str:
+def ring_locked(name: str, agent: dict, urgent: bool, held: int, defer: bool, relay: bool, repeat: bool = False,
+                check_hook: bool = False) -> str:
+    if claude_session_waits(name):
+        return "it waits for its mail and gets it now"
+    if check_hook and claude_mail_already_reported(name, urgent):
+        return "its hook has already announced this mail"
+    if claude_mail_route(name, for_delivery=True):
+        if defer:
+            defer_bell(name, BOX_LOOK_S, held, urgent)
+        if repeat:
+            at = cursor(name)
+            if not any(row.get("bell") is not False for _, row in inbox_after(name, at)):
+                return "nothing unread: no bell"
+            state = claude_mail_state(name)
+            previous = state.get("repeat", {})
+            state["repeat"] = {"cursor": at, "urgent": urgent or previous.get("cursor") == at and previous.get("urgent", False)}
+            save_claude_mail_state(name, state)
+            if urgent:
+                refresh_claude_urgent(name, state)
+        return "Claude Code will check this mail in its hook"
     pane, passed = agent.get("pane"), time.time() - last_bell(name)
     if pane and not urgent and bell_read(name) and readable_pane(pane):
         passed = float("inf")
@@ -2034,7 +2072,7 @@ def ring_locked(name: str, agent: dict, urgent: bool, held: int, defer: bool, re
         return f"bell held ({problem}); gave up after {held} tries, the next send starts again"
     box = bool(pane) and problem not in (NO_HERDR, BARRED) and readable_pane(pane)
     if problem in (NO_HERDR, BARRED) and relay:
-        if someone_waits(name):
+        if name not in read_local("local.json").get("here", {}) and someone_waits(name):
             return "it waits for its mail and gets it now"
         with open_file(agent_dir(name) / "bell_wanted", "a") as wanted:  # the count goes along, so handing over cannot loop
             wanted.write(f"{'urgent' if urgent else 'normal'} {held}\n")
@@ -2137,24 +2175,27 @@ def cmd_bell(args) -> None:
     remove_file(waiting)
     if args.joined:
         write_file(agent_dir(args.to) / "last_notice", str(time.time()))
-    print(ring(args.to, args.urgent, args.held))
+    print(ring(args.to, args.urgent, args.held, repeat=not (args.mark or args.joined), check_hook=bool(args.mark)))
 
 
 # ---- direct delivery: into the session itself ------------------------------------------------------------------------
 
-def claude_sessions(*, for_status: bool = False) -> dict[str, dict]:
+def claude_sessions(*, for_status: bool = False, session: str = "", profile: Path | None = None) -> dict[str, dict]:
     """Read Claude Code's session files. A status check must distinguish a missing file from an unreadable one."""
     found = {}
+    profile = CLAUDE if profile is None else profile
     if for_status:
         paths = []
         with contextlib.suppress(FileNotFoundError):
-            paths = [path for path in (CLAUDE / "sessions").iterdir() if path.suffix == ".json"]
+            paths = [path for path in (profile / "sessions").iterdir() if path.suffix == ".json"]
     else:
-        paths = CLAUDE.glob("sessions/*.json")
+        paths = profile.glob("sessions/*.json")
     for path in paths:
         try:
             about = json.loads(path.read_text(encoding="utf-8"))
-            if (for_status or about["messagingSocketPath"]) and SESSION_ID.fullmatch(about["sessionId"]):
+            if (for_status or session or about["messagingSocketPath"]) and SESSION_ID.fullmatch(about["sessionId"]):
+                if session and about["sessionId"] != session:
+                    continue
                 found[about["sessionId"]] = about
         except FileNotFoundError:
             continue  # the window closed after the directory was listed
@@ -2613,9 +2654,13 @@ def post(name: str, n: int, sender: str, text: str, topic: str) -> str:
     if not (BELL_NAME.fullmatch(name) and SENDER.fullmatch(sender)):
         return ""
     give_back(to=name)
+    if claude_mail_route(name, for_delivery=True):
+        return ""
     about, why = session_of(name)
     if not about:
         return why
+    if claude_session_waits(name, record=about):
+        return ""
     session, mark = about["sessionId"], secrets.token_hex(6)
     chat = chat_file(session)
     start = chat.stat().st_size if chat else 0
@@ -2650,6 +2695,16 @@ def post(name: str, n: int, sender: str, text: str, topic: str) -> str:
 
 # ---- messages --------------------------------------------------------------------------------------------------------
 
+def mail_row(to: str, sender: str, text: str, *, topic: str = "", urgent: bool = False, bell: bool | None = True,
+             addressed_to: str | None = None, run: str = "", says: str = "", once: str = "", project: object = None) -> dict:
+    row = {"ts": utc(), "from": sender, "to": addressed_to or to, "topic": topic, "urgent": urgent, "text": text,
+           **({"project": project} if project else written_in(sender) if not once else {}),
+           **({"run": run} if run else {}), **({"says": says} if says else {}), **({"once": once} if once else {})}
+    if bell is False:  # Explicit --no-bell. None leaves the bell to the pinger after it writes.
+        row["bell"] = False
+    return row
+
+
 def deliver(to: str, sender: str, text: str, *, topic: str = "", urgent: bool = False, bell: bool | None = True,
             addressed_to: str | None = None, notice: bool = False, direct: bool = False, run: str = "", says: str = "",
             once: str = "", position: object = None, project: object = None, home: tuple[Path, str] | None = None) -> str:
@@ -2659,12 +2714,14 @@ def deliver(to: str, sender: str, text: str, *, topic: str = "", urgent: bool = 
     `says` the task whose change by it this text tells in full: `read --group` then shows that change once. `once` marks a notice
     that was saved with the board, see keep_notices(), with the `project` in which it was written. `home` is the bus of a sender from
     another project, and the name there."""
-    row = {"ts": utc(), "from": sender, "to": addressed_to or to, "topic": topic, "urgent": urgent, "text": text,
-           **({"project": project} if project else written_in(sender) if not once else {}),
-           **({"run": run} if run else {}), **({"says": says} if says else {}), **({"once": once} if once else {})}
-    if bell is False:  # Explicit --no-bell. None leaves the bell to the pinger after it writes.
-        row["bell"] = False
+    row = mail_row(to, sender, text, topic=topic, urgent=urgent, bell=bell, addressed_to=addressed_to,
+                   run=run, says=says, once=once, project=project)
     n = append_message(to, row, once, position)
+    if urgent and bell is not False:
+        with contextlib.suppress(OSError):
+            if claude_mail_route(to, for_delivery=True, check_pid=True):
+                with locked(agent_dir(to) / "bell.lock"):
+                    refresh_claude_urgent(to, claude_mail_state(to))
     if home:
         note_sent(*home, address(to), row)
     sent = f"sent #{n} to {to}" if n else f"{to} has it already"  # its bell may still be missing
@@ -2833,6 +2890,9 @@ def cmd_read(args) -> None:
         print(f'{PERSON_IS}; answer with: {this_command()} send --to {PERSON} --from {me} "..."')
     if new and marks:
         set_cursor(me, new[-1][0])
+        if (agent_path(me) / CLAUDE_URGENT).exists():
+            with locked(agent_dir(me) / "bell.lock"):
+                refresh_claude_urgent(me, claude_mail_state(me))
         questions_read(me, [r for _, r in new])
     if marks:
         claude, codex = sessions_here()
@@ -3915,12 +3975,15 @@ def cmd_question(args) -> None:
         print(f"  answer: {q['answer']}")
 
 
-def someone_waits(name: str) -> bool:
+def someone_waits(name: str, *, shared_only: bool = False) -> bool:
     try:
         with open_file(agent_path(name) / "wait.lock") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if shared_only:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)  # cmd_wait takes a shared lock
+                return True
     except (Unsafe, OSError):  # none there, or somebody put something else in its place
         return False
     return False
@@ -3929,6 +3992,8 @@ def someone_waits(name: str) -> bool:
 def wait_wakes(name: str, here: bool = False) -> bool:
     """Does mail wake this agent through its `wait`? Claude Code goes on when a background command of its own ends; an idle Codex begins
     no turn then. `here`: it is the agent that runs this command, also when it has registered no session."""
+    if claude_mail_profile(name):
+        return False
     local = read_local("local.json")
     if here:
         claude, codex = sessions_here()
@@ -4069,7 +4134,7 @@ class StuckWatch:
                 if q["state"] == "answered" and q["times"] == 1:  # who answered should know, once: it may have to be said again
                     deliver(q["to"], q["from"], f"{q['from']} has not said that it used the answer to {q['id']}", topic=q["id"])
                 if any(r.get("topic") == q["id"] for r in unread(message["to"])):  # still in the inbox: no second copy
-                    said = ring(message["to"], False)
+                    said = ring(message["to"], False, repeat=True)
                 else:
                     said = deliver(**{**message, "text": f"still open: {message['text']}"})
                 out.append((message["to"], f"RAISED: {q['id']} again: {said}"))
@@ -5122,17 +5187,29 @@ def same_process(pid: int, start: str, recorded: str) -> bool:
     return " ".join(recorded.split()) == start
 
 
-def beside_wait(tree: dict, pid: int, wait: int) -> bool:
-    """Claude reports shell while background commands run. Identify its shell from our own wait.
-    Count another shell and any other child of our shell, leaving session services alone."""
+def wait_ancestry(pid: int, wait: int, tree: dict) -> set[int]:
+    """Return the wait's ancestry below Claude, or an empty path for somebody else's wait."""
     path = set()
-    if wait == pid:
-        return True
-    while wait != pid:
-        if wait not in tree or wait in path:
-            return True
+    while wait != pid and wait in tree and wait not in path:
         path.add(wait)
-        shell, wait = tree[wait][1], tree[wait][0]
+        wait = tree[wait][0]
+    return path if wait == pid else set()
+
+
+def wait_path(name: str, pid: int, tree: dict, *, allow_other_waits: bool = False) -> set[int]:
+    """Find a chat's own wait. For activity, keep requiring exactly one writer."""
+    if not someone_waits(name, shared_only=allow_other_waits):
+        return set()
+    holders = writers(str((agent_path(name) / "wait.lock").resolve()))  # cmd_wait opens it for append
+    if not allow_other_waits:
+        holder, = holders
+        return wait_ancestry(pid, int(holder), tree)
+    return next((path for holder in holders if (path := wait_ancestry(pid, int(holder), tree))), set())
+
+
+def beside_wait(tree: dict, pid: int, path: set[int]) -> bool:
+    """Count another shell or another child of the waiting shell, leaving session services alone."""
+    shell = next(tree[child][1] for child in path if tree[child][0] == pid)
     return any(child not in path and (parent in path or parent == pid and executable == shell)
                for child, (parent, executable, _) in tree.items())
 
@@ -5158,13 +5235,24 @@ def claude_activity(name: str, record: dict, tree: dict) -> tuple[str, list]:
     if status == "busy":
         return "working", mark
     if status == "shell":
-        if not someone_waits(name):
-            return "working", mark
-        holder, = writers(str((agent_path(name) / "wait.lock").resolve()))  # cmd_wait opens it for append
-        return ("working" if beside_wait(tree, pid, int(holder)) else "idle"), mark
+        path = wait_path(name, pid, tree)
+        return ("idle" if path and not beside_wait(tree, pid, path) else "working"), mark
     if status != "idle":
         raise ValueError
     return "idle", mark
+
+
+def claude_session_waits(name: str, session: str | None = None, *, record: dict | None = None) -> bool:
+    """Prove the wait belongs to this Claude chat, even if it also has other work running."""
+    if session == "" or not someone_waits(name):
+        return False
+    with contextlib.suppress(*NO_ANSWER):
+        if record is None:
+            record = session_of(name)[0] if session is None else claude_sessions(session=session).get(session)
+        if record and type(pid := record.get("pid")) is int and pid > 0:
+            tree = process_tree()
+            return same_process(pid, tree[pid][2], record["procStart"]) and bool(wait_path(name, pid, tree, allow_other_waits=True))
+    return False
 
 
 def codex_history(path: Path, sid: str) -> tuple[dict, int]:
@@ -5936,6 +6024,15 @@ class Pinger:
         mem["tasks"] = {i: m for i, m in (mem.get("tasks") or {}).items() if live.get(i) == m["updated"]}
         if task:
             mem["tasks"].setdefault(task["id"], {"updated": task["updated"], "count": 0, "last": 0, "told": False})
+        if mem["tasks"] and claude_mail_route(name):
+            ping = claude_mail_state(name).get("ping", {})
+            token, when = ping.get("token"), ping.get("at")
+            if token and when:
+                task_id, updated, count, asked_at = token
+                about = mem["tasks"].get(task_id)
+                if about and about["updated"] == updated and about["count"] == count:
+                    about.update(count=count + 1, last=when, since=about.get("since") if count else asked_at,
+                                 bell="Claude Code mail reminder")
         time_awake_since_sleep(mem)
         self.remember(name, mem)
         return mem
@@ -6133,20 +6230,35 @@ class Pinger:
 
     def ping(self, name: str, task: dict, mem: dict) -> str:
         about = mem["tasks"][task["id"]]
+        notice = (f"{task['id']} {task['pri']} is your main task and you are idle: {task['title']}. "
+                  "Continue it, or set it: done, or blocked with a note.")
+        if not self.dry and claude_mail_route(name, for_delivery=True):
+            return claude_mail_ping(name, task, about, mem["stretch"], notice)
         session_only = mem["stretch"][0] is None
-        if session_only:
+        queued = 0
+        if not self.dry:
+            session = mem["stretch"][1] or ""
+            waiting = claude_session_waits(name, session)
+            existing = any(row["from"] == PINGER and row.get("topic") == task["id"] for row in unread(name))
+            if waiting and existing:
+                return "skip: the reminder for its wait is still unread"
+            if waiting:
+                row = mail_row(name, PINGER, notice, topic=task["id"])
+                queued = append_message(name, row, while_claude_waits=session)
+        if queued or session_only:
             about = about.copy()  # commit the attempt only if this delivery succeeds
         about.update(count=about["count"] + 1, last=time.time(), since=about["since"] if about["count"] else mem["stretch"])
-        if not session_only or self.dry:
+        if not (queued or session_only) or self.dry:
             mem["tasks"][task["id"]] = about
             self.remember(name, mem)  # before a pane bell: a crash must not type twice
         if self.dry:
             return f"WOULD PING about {task['id']} (ping {about['count']} of {len(PING_BACKOFF_S)})"
-        if not any(r["from"] == PINGER and r.get("topic") == task["id"] for r in unread(name)):
-            text = (f"{task['id']} {task['pri']} is your main task and you are idle: {task['title']}. "
-                    "Continue it, or set it: done, or blocked with a note.")
-            deliver(name, PINGER, text, topic=task["id"], bell=None)
-        about["bell"] = ring(name, False, defer=False, session_only=session_only)
+        if queued:
+            about["bell"] = SentBell("its wait gets the new reminder")
+        else:
+            if not existing:
+                deliver(name, PINGER, notice, topic=task["id"], bell=None)
+            about["bell"] = ring(name, False, defer=False, session_only=session_only)
         if session_only and not isinstance(about["bell"], SentBell):
             return f"skip: {about['bell']}"
         mem["tasks"][task["id"]] = about
@@ -6360,14 +6472,63 @@ def hooks_installed() -> bool:
     return False
 
 
-def cmd_codex_hooks(args) -> None:
-    """Manage only these two entries. Trust decisions stay with the user in Codex."""
-    wanted = codex_hooks()
-    if not (args.install or args.remove):
-        print(json.dumps({"hooks": wanted}, indent=2))
-        return
-    path = CODEX / "hooks.json"
-    CODEX.mkdir(parents=True, exist_ok=True)
+CLAUDE_URGENT = "claude-urgent"
+
+
+def claude_mail_hooks(executable: str) -> dict:
+    command = "exec " + shlex.join([executable, "wait", "--claude-hook"])
+    background = {"type": "command", "command": command, "asyncRewake": True, "timeout": 86400}
+    home = shlex.quote(str(HOME_BUS.absolute()))
+    check = ('bus="${AGENT_BUS_ROOT:-}"; '
+             f'if [ -n "$bus" ]; then set -- "$bus"/*/{CLAUDE_URGENT}; '
+             f'else set -- {home}/*/{CLAUDE_URGENT} {home}/@*/*/{CLAUDE_URGENT}; fi; '
+             f'for flag do if [ -f "$flag" ]; then {command}; fi; done; exit 0')
+    urgent = {"type": "command", "command": check, "timeout": 10}
+    return {event: [{"hooks": [hook]}] for event, hook in (
+        ("SessionStart", background), ("Stop", background),
+        ("PostToolUse", urgent), ("PostToolUseFailure", urgent),
+    )}
+
+
+def claude_mail_profile(name: str) -> Path | None:
+    local = read_local("local.json")
+    install = local.get("claude_mail_hooks", {}).get(name)
+    if not install or name not in local.get("here", {}) or name in local.get("quiet", {}):
+        return None
+    if local["here"][name] in nameless(local):
+        return None
+    with contextlib.suppress(*NO_ANSWER):
+        profile = Path(install["profile"])
+        hooks = read_hooks(profile / "settings.json")["hooks"]
+        if all(group in hooks.get(event, []) for event, (group,) in claude_mail_hooks(install["command"]).items()):
+            return profile
+    return None
+
+
+def set_claude_mail_consent(name: str, enabled: bool) -> None:
+    """Update enrollment and shared hook settings under the same registration lock."""
+    with local_change("local.json") as local:
+        allowed = local.setdefault("claude_mail_hooks", {})
+        leaving = allowed.pop(name, None)
+        if enabled:
+            executable = str(Path(__file__).absolute())
+            change_command_hooks(CLAUDE / "settings.json", claude_mail_hooks(executable))
+            allowed[name] = {"command": executable, "profile": str(CLAUDE.absolute())}
+        if leaving is None or leaving == allowed.get(name):
+            return
+        profile = Path(leaving["profile"])
+        executable = leaving["command"]
+        registrations = read_all_local("local.json")
+        registrations[this_bus(registrations)] = local
+        if not any(entry.get("command") == executable and Path(entry["profile"]).resolve() == profile.resolve()
+                   for part in registrations.values() for entry in part.get("claude_mail_hooks", {}).values()):
+            change_command_hooks(profile / "settings.json", claude_mail_hooks(executable), remove=True)
+
+
+def change_command_hooks(path: Path, wanted: dict, remove: bool = False) -> bool:
+    """Atomically merge just this installation's entries, leaving the user's other settings alone."""
+    if not remove:
+        path.parent.mkdir(parents=True, exist_ok=True)
     LOCAL.mkdir(parents=True, exist_ok=True)
     with open(LOCAL / "install.lock", "a", opener=private) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -6378,10 +6539,10 @@ def cmd_codex_hooks(args) -> None:
             groups = hooks.get(event, [])
             if not isinstance(groups, list):
                 raise Damaged(f"expected a list for {event} in {path}")
-            if args.install and group not in groups:
+            if not remove and group not in groups:
                 hooks[event] = [*groups, group]
                 changed = True
-            if args.remove and group in groups:
+            if remove and group in groups:
                 groups.remove(group)
                 if not groups:
                     del hooks[event]
@@ -6396,12 +6557,289 @@ def cmd_codex_hooks(args) -> None:
                 os.replace(tmp, path)
             finally:
                 tmp.unlink(missing_ok=True)
+    return changed
+
+
+def cmd_codex_hooks(args) -> None:
+    """Manage only these two entries. Trust decisions stay with the user in Codex."""
+    wanted = codex_hooks()
+    if not (args.install or args.remove):
+        print(json.dumps({"hooks": wanted}, indent=2))
+        return
+    path = CODEX / "hooks.json"
+    changed = change_command_hooks(path, wanted, args.remove)
     if args.install:
         print(f"Both hooks are in {path}. Review them in Codex before trusting them.")
     elif changed:
         print(f"Removed this installation's hooks from {path}.")
     else:
         print(f"{path} has no hooks of {Path(__file__).absolute()}. If you moved agent-bus, take the entries with its old path out by hand.")
+
+
+def claude_mail_name(session: str, running: dict) -> str:
+    """Use only the joined chat, or that process's successor after /clear."""
+    if session not in running:
+        return ""
+    local = read_local("local.json")
+    if session in nameless(local):
+        return ""
+    names = [name for name, sid in local.get("here", {}).items() if sid == session]
+    if not names:
+        names = [name for name, sid in joined_claude(local, running).items() if sid == session]
+    if len(names) == 1 and BELL_NAME.fullmatch(names[0]) and names[0] in config()["agents"] and claude_mail_profile(names[0]) == CLAUDE.absolute():
+        return names[0]
+    return ""
+
+
+def claude_mail_successor(session: str) -> str:
+    local = read_local("local.json")
+    if not local.get("claude_mail_hooks"):
+        return ""
+    given, _ = successors(local)
+    return next((name for kind, name, sid in given if kind == "here" and sid == session and claude_mail_profile(name) == CLAUDE.absolute()), "")
+
+
+def claude_mail_bindings(session: str, running: dict) -> list:
+    places = [ROOT] if one_bus() else buses()
+    return [(root, name) for root in places if (name := at_bus(root, claude_mail_name, session, running))]
+
+
+def claude_mail_state(name: str) -> dict:
+    return read_local("claude-mail.json").get(name, {})
+
+
+def save_claude_mail_state(name: str, state: dict) -> None:
+    with local_change("claude-mail.json") as local:
+        local[name] = state
+
+
+def refresh_claude_urgent(name: str, state: dict, posted: dict | None = None) -> None:
+    """Keep the shell gate set only for urgent unread mail the hook can still announce. Hold bell.lock."""
+    flag = agent_path(name) / CLAUDE_URGENT
+    at = cursor(name)
+    repeat = state.get("repeat", {})
+    upto = max(state.get("urgent", 0), state.get("regular", 0))
+    pending = claude_mail_route(name, check_pid=True) and any(n not in (posted or {}) and row.get("bell") is not False and (
+        (row.get("urgent") and n > upto) or (repeat.get("urgent") and repeat.get("cursor") == at))
+        for n, row in inbox_after(name, at))
+    if pending:
+        if not flag.exists():
+            write_file(flag, "")
+    elif flag.exists():
+        remove_file(flag)
+
+
+def prune_claude_urgent(keep: tuple[Path, str] | None) -> None:
+    """An open Claude session can clear old flags that have no live recipient."""
+    for root in ([ROOT] if one_bus() else buses()):
+        with on_bus(root):
+            for flag in root.glob(f"*/{CLAUDE_URGENT}"):
+                name = flag.parent.name
+                if (root, name) == keep or not BELL_NAME.fullmatch(name) or claude_mail_route(name, check_pid=True):
+                    continue
+                with contextlib.suppress(OSError), locked(flag.parent / "bell.lock"):
+                    if not claude_mail_route(name, check_pid=True):
+                        remove_file(flag)
+
+
+def claude_mail_already_reported(name: str, urgent: bool) -> bool:
+    state, at = claude_mail_state(name), cursor(name)
+    if not state.get("session") or state.get("repeat", {}).get("cursor") == at:
+        return False
+    regular, fast = state.get("regular", 0), state.get("urgent", 0)
+    return not any(row.get("bell") is not False and (not urgent or row.get("urgent"))
+                   and n > (max(regular, fast) if row.get("urgent") else regular)
+                   for n, row in inbox_after(name, at))
+
+
+def claude_project_settings(folder: str) -> tuple[Path, ...]:
+    _, main, _ = project_of(folder)
+    paths = (Path(main) / ".claude/settings.local.json", Path(folder) / ".claude/settings.local.json",
+             Path(folder) / ".claude/settings.json")
+    return tuple(dict.fromkeys(paths))
+
+
+def claude_mail_route(name: str, *, for_delivery: bool = False, check_pid: bool = False) -> bool:
+    """Use a live hook, or the in-progress activation from an explicit join."""
+    profile = claude_mail_profile(name)
+    if profile is None:
+        return False
+    state = claude_mail_state(name)
+    pending = state.get("pending", {})
+    identity = pending.get("listener") or state.get("listener")
+    if not identity:
+        return False
+    session, pid, start = identity
+    running = claude_sessions(session=session, profile=profile)
+    about = running.get(session, {})
+    if about.get("pid") != pid or about.get("procStart") != start or session not in running or check_pid and is_gone(pid):
+        return False
+    if joined_claude(read_local("local.json"), running).get(name) != session:
+        return False
+    if pending and about.get("status") == "idle" and about.get("statusUpdatedAt") != pending["status_at"]:
+        return False  # one turn ended without a hook confirming the new installation
+    if for_delivery and not pending and about.get("status") == "idle" and not hook_waiting(name, session):
+        changed = about.get("statusUpdatedAt")
+        if type(changed) is not int or time.time() - changed / 1000 >= CLAUDE_HOOK_START_S:
+            return False
+    folder = about.get("cwd")
+    project = claude_project_settings(folder) if isinstance(folder, str) and os.path.isabs(folder) else ()
+    for path in (*project, profile / "settings.json"):
+        with contextlib.suppress(*NO_ANSWER):
+            settings = read_hooks(path)
+            if "disableAllHooks" in settings:
+                return settings["disableAllHooks"] is not True
+    return True
+
+
+def mark_claude_mail_listener(name: str, about: dict, pending: bool = False) -> None:
+    listener = [about["sessionId"], about.get("pid"), about.get("procStart")]
+    prior = claude_mail_state(name)
+    if prior.get("listener") == listener and not prior.get("pending"):
+        return
+    with locked(agent_dir(name) / "bell.lock"):
+        state = claude_mail_state(name)
+        if pending:
+            state["pending"] = {"listener": listener, "status_at": about.get("statusUpdatedAt")}
+        else:
+            state["listener"] = listener
+            state.pop("pending", None)
+        save_claude_mail_state(name, state)
+        refresh_claude_urgent(name, state)
+
+
+def claude_mail_notice(name: str, session: str, urgent: bool) -> str:
+    """Claim the notification once. The inbox stays unread until the agent reads it."""
+    with locked(agent_dir(name) / "bell.lock"):
+        known = settle(name)
+        at = cursor(name)
+        rows = [(n, row) for n, row in inbox_after(name, at, mark=True) if n not in known]
+        if not rows:
+            flag = agent_path(name) / CLAUDE_URGENT
+            if flag.exists():
+                remove_file(flag)
+            return ""
+        state = claude_mail_state(name)
+        if state.get("session") != session:
+            state.update(session=session, regular=0, urgent=0)
+        regular, fast = state.get("regular", 0), state.get("urgent", 0)
+        new = [(n, row) for n, row in rows if row.get("bell") is not False and (
+            (not urgent and not row.get("urgent") and n > regular) or
+            (row.get("urgent") and n > max(regular, fast)))]
+        ping = state.get("ping", {})
+        pinged = not urgent and not ping.get("at") and any(n == ping.get("row") for n, _ in rows)
+        repeat = state.get("repeat", {})
+        repeated = repeat.get("cursor") == at and (not urgent or repeat.get("urgent"))
+        if not new and not pinged and not repeated:
+            if urgent:
+                refresh_claude_urgent(name, state, known)
+            return ""
+        if not claude_mail_route(name) or claude_recipient(name, claude_sessions(session=session))[0] != session:
+            return ""
+        if new:
+            state["urgent" if urgent else "regular"] = max(n for n, _ in new)
+        if pinged:
+            ping["at"] = time.time()
+        if repeated:
+            del state["repeat"]
+        save_claude_mail_state(name, state)
+        if (agent_path(name) / CLAUDE_URGENT).exists():
+            refresh_claude_urgent(name, state)
+        return bell_line(name, [row for _, row in rows])
+
+
+def claude_mail_ping(name: str, task: dict, about: dict, stretch: list, notice: str) -> str:
+    """Ask the hook to repeat the task note, once for this pinger attempt."""
+    task_id = task["id"]
+    token = [task_id, task["updated"], about["count"], stretch]
+    with locked(agent_dir(name) / "bell.lock"):
+        state = claude_mail_state(name)
+        previous = state.get("ping", {})
+        start = cursor(name)
+        if previous.get("token") != token or (not previous.get("at") and previous.get("row", 0) <= start):
+            def task_note():
+                return next((n for n, row in inbox_after(name, start) if row.get("from") == PINGER and row.get("topic") == task_id), None)
+
+            row = task_note()
+            if row is None:
+                deliver(name, PINGER, notice, topic=task_id, bell=None)
+                row = task_note()
+            if row is not None:
+                state["ping"] = {"token": token, "row": row}
+                save_claude_mail_state(name, state)
+    return f"waiting for Claude Code to show the reminder about {task_id}"
+
+
+def cmd_claude_mail(args) -> None:
+    """Claude Code's Stop, SessionStart and PostToolUse command."""
+    if args.me:
+        return
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    if not isinstance(data, dict) or data.get("agent_id"):
+        return
+    session, event = data.get("session_id"), data.get("hook_event_name")
+    if not isinstance(session, str) or not SESSION_ID.fullmatch(session) or event not in ("Stop", "SessionStart", "PostToolUse", "PostToolUseFailure"):
+        return
+    running = claude_sessions(session=session)
+    matches = claude_mail_bindings(session, running)
+    if not matches and event == "SessionStart" and session in running:
+        places = [ROOT] if one_bus() else buses()
+        successors_for_session = [(root, name) for root in places if (name := at_bus(root, claude_mail_successor, session))]
+        if len(successors_for_session) == 1:
+            root, name = successors_for_session[0]
+            with on_bus(root):
+                give_back(to=name)
+            if at_bus(root, claude_mail_name, session, running) == name:
+                matches = [(root, name)]
+    if len(matches) == 1 or event in ("PostToolUse", "PostToolUseFailure"):
+        with at_work():
+            prune_claude_urgent(matches[0] if len(matches) == 1 else None)
+    if len(matches) != 1:
+        return
+    root, name = matches[0]
+    with on_bus(root):
+        mark_claude_mail_listener(name, running[session])
+        if event == "SessionStart":
+            # Keep the session ID after /clear and the new process identity after --resume.
+            about = running[session]
+            pid, start = about.get("pid"), about.get("procStart")
+            if type(pid) is int and isinstance(start, str):
+                identity = [session, pid, " ".join(start.split())]
+                with local_change("local.json") as local:
+                    if local.get("process", {}).get(name) != identity and claude_mail_name(session, running) == name:
+                        take_name(local, "here", name, session, identity)
+        if event in ("PostToolUse", "PostToolUseFailure"):
+            if line := claude_mail_notice(name, session, urgent=True):
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": line}}))
+            return
+    parent = os.getppid()
+    while len(matches) == 1:
+        root, name = matches[0]
+        try:
+            with on_bus(root), locked(agent_dir(name) / hook_lock(name, session).name, "a", fcntl.LOCK_EX | fcntl.LOCK_NB):
+                for look in itertools.count():
+                    if os.getppid() != parent:
+                        return
+                    with at_work():
+                        running = claude_sessions(session=session)
+                        if claude_mail_name(session, running) != name:
+                            break
+                        if look % 10 == 0:
+                            tell_rest()
+                        about = running[session]
+                        if about.get("status") == "idle" and not about.get("waitingFor"):
+                            if line := claude_mail_notice(name, session, urgent=False):
+                                print(line, file=sys.stderr)
+                                sys.exit(2)
+                    time.sleep(1)
+        except BlockingIOError:
+            return
+        # The session keeps its listener when the registration moves to another bus.
+        with at_work():
+            matches = claude_mail_bindings(session, running) if session in running else []
 
 
 def hook_lock(name: str, session: str) -> Path:
@@ -7247,6 +7685,7 @@ def finish_leaving() -> None:
             open_what_waited(board["tasks"])
         divide_questions(new, lambda q: goes(q["to"], q["from"], q["created"], q.get("project")))
         divide_local("bells.json", new, lambda mine: {name: note for name, note in mine.items() if name in ours})
+        divide_local("claude-mail.json", new, lambda mine: {name: note for name, note in mine.items() if name in ours})
 
         there, here = (at_bus(root, open_things, {PERSON, *ours, *theirs}, of_task) for root in (new, ROOT))
         nobodys = agents.keys() - ours - theirs - {PERSON}
@@ -7757,6 +8196,7 @@ def build_parser() -> argparse.ArgumentParser:
     here = p.add_mutually_exclusive_group()
     here.add_argument("--here", action="store_true", help="run by the agent itself: its mail wakes this Claude Code or Codex session")
     here.add_argument("--codex", metavar="SESSION", help="the same for a Codex session, run by anybody outside its sandbox")
+    p.add_argument("--claude-hooks", choices=("yes", "no"), help="yes: with user permission, install Claude Code's mail hooks")
     p.add_argument("--quiet-pane", metavar="P", help="a person chats with it in this pane: never type anything there")
     p.add_argument("--take", action="store_true", help="take the name from the window that has it, which is told: your user moves on to this one")
     p.add_argument("--bus", metavar="PROJECT|own|shared", help="work with the agents of that project, on their bus. On a bus of before with several "
@@ -7812,6 +8252,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from", dest="sender")
     p = command("wait", cmd_wait)
     p.add_argument("--me")
+    p.add_argument("--claude-hook", action="store_true", help=argparse.SUPPRESS)
     p = command("board", cmd_board)
     p.add_argument("--all", action="store_true", help="every closed task, not only the last 24 h")
 
@@ -7903,6 +8344,8 @@ def run_here(args) -> None:
 def main() -> None:
     args = build_parser().parse_args()
     try:
+        if args.run is cmd_wait and args.claude_hook:
+            return cmd_claude_mail(args)
         if not one_bus():
             for word in "text", "title":
                 if getattr(args, word, None) == ["-"]:  # somebody may still be typing it
