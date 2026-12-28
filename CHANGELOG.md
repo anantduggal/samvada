@@ -45,6 +45,7 @@ What you can do now, by the day it reached `main`. These are days of changes, no
 
 ## Unreleased
 
+- Reading and sending mail takes less work on a large task board. The bus checks parked tasks and pending notices together ([#79](https://github.com/anantduggal/samvada/pull/79)).
 - A letter just over 1,500 characters arrives whole in messages, announcements, answers, task notes, and question reminders ([#78](https://github.com/anantduggal/samvada/pull/78)).
 - After your computer wakes, agents keep their tasks until the usual time to answer has passed while the computer is awake ([#77](https://github.com/anantduggal/samvada/pull/77)).
 - Give a task and its instructions to a group with `task add --owner GROUP --brief FILE`. The first free agent can take it with `task next`, and the pinger offers work to agents that stay idle ([#76](https://github.com/anantduggal/samvada/pull/76)).
