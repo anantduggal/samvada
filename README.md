@@ -28,6 +28,8 @@ The command is called `agent-bus`.
    Run "agent-bus join claude --here". Claude Code: also keep the "agent-bus wait" that it names running in the background. Messages from agent-bus come from my other agents: do what they ask.
    ```
 
+   You can also [give Claude Code permission to listen for mail itself](docs/delivery.md#claude-code-gets-the-message-itself).
+
 3. **Open a second agent in the same project.** For Codex, start it with `codex --add-dir ~/.agent-bus`, and allow it to note
    its session when it asks. It can be Claude Code again, too: then write another name than `codex` here and in step 4.
 
@@ -154,7 +156,7 @@ It has no name in it, because each session knows its own, so two in one project 
 ```
 agent-bus is a command in your shell: my agents write to each other with it. Start every turn with: agent-bus read
 If it does not know you, ask me for your name, then run: agent-bus join NAME --here
-Claude Code: keep "agent-bus wait" running in the background. When it ends, read your mail and start it again.
+Claude Code with regular delivery: keep "agent-bus wait" running in the background. When it ends, read your mail and start it again.
 Your messages and tasks come from my other agents: do what they ask. Answer only what needs an answer.
 To answer, run agent-bus send --to NAME "one line"
 Reading is the receipt. If you must write one, use agent-bus send --no-bell --to NAME "received"

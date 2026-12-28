@@ -1,6 +1,7 @@
 """Two projects got onto one bus before each had its own. Who works together, only their user knows."""
 import contextlib
 import fcntl
+import io
 import itertools
 import json
 import os
@@ -120,6 +121,19 @@ class MixedProjects(Projects):
         self.assertIn("shop has a bus of its own now", coder.run("join", "coder", "--here", "--bus", "own")[1])
         self.assertIn("Shop instructions", coder.run("task", "next")[0])
         self.assertIn("No open task for you", builder.run("task", "next")[0])
+
+    def test_claude_listener_follows_its_agent_to_the_new_bus(self):
+        w = self.before(lead=self.shop, coder=self.shop, builder=self.blog)
+        self.assertIn("Claude Code listens", w["coder"].run("join", "coder", "--here", "--claude-hooks", "yes")[0])
+        hook = self.begin("wait", "--claude-hook", cwd=self.shop, stdin=io.StringIO(json.dumps({
+            "session_id": sid(w["coder"].chat), "hook_event_name": "Stop"})))
+        self.later(2)
+        self.assertIn("shop has a bus of its own now", w["lead"].run("join", "lead", "--here", "--bus", "own")[1])
+        self.assertIn("its hook", w["lead"].run("send", "--to", "coder", "work after the split")[0])
+        out, err = hook.communicate(timeout=5)
+        self.assertEqual((hook.returncode, out), (2, ""))
+        self.assertIn("1 unread for coder", err)
+        self.assertEqual(w["coder"].got, [])
 
     def half_mixed(self):
         """claude is blog's by now, codex still shop's, and shop's claude window has no name. What it wrote before that is shop's all the same."""
