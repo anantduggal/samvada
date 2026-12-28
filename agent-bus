@@ -5500,6 +5500,43 @@ def ping_memory(name: str) -> dict:
         return {}
 
 
+def sleep_clock() -> tuple[int, int, int] | None:
+    """Awake time and the bounds on total suspend time, in nanoseconds."""
+    if sys.platform == "darwin":
+        awake_id = getattr(time, "CLOCK_UPTIME_RAW", None)
+        elapsed_id = getattr(time, "CLOCK_MONOTONIC_RAW", None)
+    else:
+        awake_id = getattr(time, "CLOCK_MONOTONIC", None)
+        elapsed_id = getattr(time, "CLOCK_BOOTTIME", None)
+    if awake_id is None or elapsed_id is None:
+        return None
+    # Bracket the elapsed reading so a delay between reads cannot look like system sleep.
+    before = time.clock_gettime_ns(awake_id)
+    elapsed = time.clock_gettime_ns(elapsed_id)
+    awake = time.clock_gettime_ns(awake_id)
+    precision = 1000  # a microsecond, to cover different rounding in the two clocks
+    return awake, elapsed - awake - precision, elapsed - before + precision
+
+
+def time_awake_since_sleep(mem: dict) -> float:
+    """Restart the silence interval after a sleep, also across watcher restarts."""
+    if (sample := sleep_clock()) is None:
+        return math.inf
+    awake, least, most = sample
+    # Keep the bounds: a late clock read may be too broad to locate a sleep yet.
+    prior = mem.get("silence_clock")
+    known = (isinstance(prior, dict) and all(isinstance(prior.get(key), int) for key in ("awake", "least", "most"))
+             and (prior.get("since") is None or isinstance(prior.get("since"), int)))
+    if known and awake >= prior["awake"] and least <= prior["most"] and most >= prior["least"]:
+        least, most = max(least, prior["least"]), min(most, prior["most"])
+        since = prior.get("since")
+    else:
+        # A legacy observation has no sleep count. If this boot has slept, start with a full awake interval.
+        since = awake if known or least > 0 else None
+    mem["silence_clock"] = {"awake": awake, "least": least, "most": most, "since": since}
+    return math.inf if since is None else (awake - since) / 10**9
+
+
 def session_file(program: str | None, session: str | None) -> Path | None:
     """The file that Claude Code or Codex keeps of a session."""
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
@@ -5884,6 +5921,7 @@ class Pinger:
         mem["tasks"] = {i: m for i, m in (mem.get("tasks") or {}).items() if live.get(i) == m["updated"]}
         if task:
             mem["tasks"].setdefault(task["id"], {"updated": task["updated"], "count": 0, "last": 0, "told": False})
+        time_awake_since_sleep(mem)
         self.remember(name, mem)
         return mem
 
@@ -5984,6 +6022,7 @@ class Pinger:
             return ""
         about = mem["tasks"][task["id"]] if task else {"count": 0}
         closed = stretch[2] == "gone"
+        required_awake = SILENT_S
         if stretch[0] and seen.get("agent") == "codex":
             if stretch[2] == "hung":
                 failing = ""
@@ -5993,6 +6032,7 @@ class Pinger:
         else:
             failing = "" if closed else failing_since(seen.get("agent"), stretch[1])
         if closed:
+            required_awake = PING_IDLE_S
             if now_s < mem["idle_since"] + PING_IDLE_S:
                 return "skip: session closed, allowing time to restart"
             why = "" if (mem.get("silent") or {}).get("stretch") == stretch else "its session closed"
@@ -6000,8 +6040,10 @@ class Pinger:
             why = f"every request to its model has failed since {failing[:10]} {failing[11:16]} UTC"
         elif about["count"] >= len(PING_BACKOFF_S) and about.get("since") == stretch and now_s - about["last"] >= SILENT_S:
             why = f"it has begun nothing since the first of {about['count']} reminders"
-        elif stretch[2] == "hung" and (mem.get("silent") or {}).get("stretch") != stretch:
-            why = f"it hangs in the middle of a turn, with no sign of life since {stretch[3][:10]} {stretch[3][11:16]} UTC"
+        elif stretch[2] == "hung":
+            required_awake = HUNG_S
+            why = "" if (mem.get("silent") or {}).get("stretch") == stretch else (
+                f"it hangs in the middle of a turn, with no sign of life since {stretch[3][:10]} {stretch[3][11:16]} UTC")
         elif (silent := mem.get("silent")) and (silent["stretch"] == stretch or failing and failing == silent["failing"]):
             why = ""
         else:
@@ -6019,6 +6061,9 @@ class Pinger:
                 return "skip: it moved during this pass"
             if task and board_load()["tasks"].get(task["id"]) != task:
                 return "skip: the task changed"
+        if time_awake_since_sleep(mem) < required_awake:
+            self.remember(name, mem)
+            return "skip: allowing the full time awake after the computer slept"
         if not why:
             return self.hand_over(name, lead, mem, again=True)
         if failing:

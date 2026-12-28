@@ -228,6 +228,7 @@ activity, the idle timer starts over at the next confirmed idle check. Direct de
   minutes, if the agent has begun no turn since the first of three reminders, or if a turn hangs. A failed delivery
   never counts as an ignored reminder. A line still waiting in the Codex queue counts only once.
   A hang requires 30 minutes without a sign of life during an open turn.
+  After the computer has slept, each of these times begins anew and has to pass while it is awake.
   The agent keeps its work while it waits for approval, runs a command or finishes a build in the background.
   The original senders stay on the forwarded messages so the lead can answer them. The agent
   keeps its mail and gets a note saying who has the work. New work follows until the agent responds or joins again.
