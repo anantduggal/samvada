@@ -47,12 +47,13 @@ Messages
 
 Task board (one shared list of priorities and tasks)
   agent-bus board [--all]                                            open tasks by priority, then blocked, then done in 24 h
-  agent-bus task add --owner NAME --pri P000|P00|P0|P1|P2|P3|P4 [--after IDS] [--with ID] [--files PATHS] [--pr N]
-                     [--from NAME] [--no-bell] TITLE
+  agent-bus task add --owner NAME|GROUP --pri P000|P00|P0|P1|P2|P3|P4 [--after IDS] [--with ID] [--files PATHS] [--pr N]
+                     [--from NAME] [--no-bell] [--brief FILE|-] TITLE
         --no-bell leaves the task notice for the next read without ending a wait or ringing later
   agent-bus task list [--owner NAME] [--all|--parked]                open tasks (all statuses with --all)
-  agent-bus task update ID [--status open|doing|blocked|done|dropped] [--pri P] [--owner NAME] [--after IDS|none]
-                        [--with ID|none] [--files PATHS|none] [--note TEXT] [--from NAME] [--yes "WORDS"]
+  agent-bus task next [--me NAME]                                      take the next available task and read its instructions
+  agent-bus task update ID [--status open|doing|blocked|done|dropped] [--pri P] [--owner NAME|GROUP] [--after IDS|none]
+                        [--with ID|none] [--files PATHS|none] [--brief FILE|-] [--note TEXT] [--from NAME] [--yes "WORDS"]
   agent-bus task update ID --status parked --until TIME|--after IDS --note WHY --yes "WORDS"
         not now: it leaves the list, and the lead is told when to look again. Only the user parks a task, and only the user
         takes it out again: --yes holds their own words, which must stand in this chat. At a terminal nobody needs it
@@ -216,6 +217,7 @@ OWN = ROOT  # that of whoever runs this command: it may write to another one
 PROJECT_BUS = re.compile(r"@[A-Za-z0-9._-]+-[0-9a-f]{12}")  # the folder of a project's bus, in HOME_BUS; no agent can be called so
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # UTC; sorts as text
 MAX_TEXT = 1500
+MAX_BRIEF = 64 * 1024  # a brief is kept on the board, which every command reads
 MAX_TITLE = 300
 PRIORITIES = ("P000", "P00", "P0", "P1", "P2", "P3", "P4")
 AT_ONCE = ("P000", "P00")  # whoever gets such a task hears of it as urgent mail
@@ -288,6 +290,7 @@ PING_TASK_AGE_S = 600  # leave a task alone this long after it was added or upda
 PING_IDLE_S = 300  # the agent must have been idle without a break this long
 LEFT_S = 70  # Codex keeps a chat loaded for about 60 s after its last window has gone
 LET_GO_S = 120  # allow for Codex to release the previous chat's log after /new
+QUEUE_IDLE_S = LET_GO_S  # give an idle chat time to finish a handoff or start its next turn
 HUNG_S = 1800  # silence during an open turn, excluding time spent waiting for approval or a running tool
 SILENT_S = 600  # requests to a model that fail for this long, or a last reminder without effect for this long, are told to the orchestrator
 SESSION_BLOCK = 1 << 18  # how much of the end of a session's file is read first
@@ -2832,12 +2835,13 @@ def cmd_read(args) -> None:
             tidy(me)
     everything = board_tasks()
     print_tasks(LOOK_AGAIN, [t for t in everything if t["due"] and lead_of_parked(t) == me])
-    tasks = [t for t in everything if t["owner"] == me and t["status"] in LIVE]
+    tasks = [t for t in everything if t["owner"] == me and t["status"] in LIVE and not t.get("owner_group")]
     print_tasks(f"your open tasks ({len(tasks)}):", tasks)
     if new and not before and not args.all:
         print_partners(me)
     if (agent_path(me) / "wait.lock").exists() and lacks_a_wait(me, here=True):
         print(f"nobody waits for your mail now; run this again in the background: {this_command()} wait --me {me}")
+    next_hint(me, {t["id"]: t for t in everything}, handling_mail=bool(new))
 
 
 def cmd_peek(args) -> None:
@@ -2879,6 +2883,9 @@ def cmd_who(args) -> None:
                 print(f"    {map_line(t)}")
     for group, names in sorted(cfg.get("groups", {}).items()):
         print(f"group {group}: {', '.join(names)}")
+        for t in tasks:
+            if t.get("owner_group") and t["owner"] == group and t["status"] == "open":
+                print(f"    {map_line(t)}")
     ask_about_projects()
 
 
@@ -2990,10 +2997,117 @@ def main_task(tasks: list[dict]) -> dict | None:
     return next((t for t in sorted(tasks, key=board_order) if t["status"] in ("open", "doing")), None)
 
 
+def task_groups(cfg: dict) -> dict:
+    groups = cfg.get("groups", {})
+    if not isinstance(groups, dict) or any(not isinstance(members, list) for members in groups.values()):
+        raise Damaged(f'{ROOT / "config.json"}: groups must map names to lists of agents')
+    return groups
+
+
+def task_owner(name: str, sender: str) -> tuple[str, bool]:
+    cfg = config()
+    if name in cfg["agents"] or name not in task_groups(cfg):
+        return known_agent(name, sender), False
+    if not BELL_NAME.fullmatch(name) or name.lower() in {"all", PERSON.lower(), *(n.lower() for n in cfg["agents"])}:
+        sys.exit(f"{name!r} cannot own a group task: choose a group with its own name")
+    return name, True
+
+
+def brief_lines(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    try:
+        if value == "-":
+            text = sys.stdin.read(MAX_BRIEF + 1)
+        else:
+            path = Path(value)
+            if not path.is_file():
+                sys.exit(f"{value!r}: give a brief file that exists, or use --brief - for standard input")
+            with path.open(encoding="utf-8") as file:
+                text = file.read(MAX_BRIEF + 1)
+        text = text.expandtabs()
+        size = len(text.encode("utf-8"))
+    except UnicodeError:
+        sys.exit("a task brief must be UTF-8")
+    except (OSError, ValueError) as error:
+        sys.exit(f"cannot read the task brief: {plain(error)}")
+    if size > MAX_BRIEF:
+        sys.exit(f"a task brief must fit in {MAX_BRIEF // 1024} KiB")
+    if not text.strip():
+        sys.exit("a task brief must have instructions")
+    return [clean(line) for line in text.split("\n")]
+
+
+def matches_queue(task: dict, name: str, cfg: dict) -> bool:
+    owner = task["owner"]
+    if not task.get("owner_group"):
+        return owner == name
+    return (owner not in cfg["agents"] and name in task_groups(cfg).get(owner, [])
+            and name not in others_here(task["by"], task.get("project")))
+
+
+def task_rows(tasks: dict) -> list[dict]:
+    return [t for tid, t in tasks.items() if TASK_ID.fullmatch(tid) and isinstance(t, dict) and t.get("id") == tid
+            and t.get("pri") in PRIORITIES and t.get("status") in STATUSES and isinstance(t.get("owner"), str)]
+
+
+def next_task(name: str, cfg: dict, tasks: dict) -> dict | None:
+    eligible = (t for t in task_rows(tasks) if t["status"] == "open" and matches_queue(t, name, cfg) and not unfinished(t, tasks))
+    return min(eligible, key=board_order, default=None)
+
+
+def next_hint(name: str, tasks: dict | None = None, handling_mail: bool = False) -> None:
+    with contextlib.suppress(OSError, ValueError):  # the receipt or task update has already happened
+        if tasks is None:
+            tasks = board_load()["tasks"]
+        if any(t["owner"] == name and t["status"] == "doing" and not t.get("owner_group") for t in task_rows(tasks)):
+            return
+        if task := next_task(name, config(), tasks):
+            intro = "When you are through with this, next for you" if handling_mail else "Next for you"
+            print(f"{intro}: {task['id']} {task['pri']} {task['title']}. Take it: {this_command()} task next")
+
+
+def queue_mail_waits(name: str) -> bool:
+    return bool(news(name, "read")) or any(q["from"] == name and q["state"] in UNANSWERED for q in open_questions())
+
+
+def queue_lead(group: str, leads: dict) -> str | None:
+    return leads.get(group, leads.get("all"))
+
+
+def print_brief(task: dict, until: str = "~") -> None:
+    brief = task.get("brief")
+    if task.get("brief_at", task["created"]) <= until and isinstance(brief, list) and all(isinstance(line, str) for line in brief):
+        print("Instructions:", *brief, sep="\n")
+
+
+def print_claim(task: dict, verb: str) -> None:
+    print(f"{verb} {task_line(task)}")
+    print_brief(task)
+    if files_of(task):
+        print(f"files: {', '.join(files_of(task))}")
+
+
+def queue_used(board: dict, group: str) -> None:
+    used = board.get("queue_groups")
+    known = [name for name in used if isinstance(name, str)] if isinstance(used, list) else []
+    if group not in known:
+        board["queue_groups"] = [*known, group]
+
+
+def got_work(board: dict, name: str) -> None:
+    notified = board.get("empty_queues")
+    for members in notified.values() if isinstance(notified, dict) else ():
+        if isinstance(members, list) and name in members:
+            members[:] = [member for member in members if member != name]
+
+
 def task_line(t: dict) -> str:
     pr = f" #{t['pr']}" if t.get("pr") and f"#{t['pr']}" not in t["title"] else ""
     waits = f"  waits for {', '.join(t['waits'])}" if t.get("waits") else f"  until {until_when(t)}" if t["status"] == "parked" else ""
     last = f"  | {t['notes'][-1]['text']}" if t.get("notes") else ""
+    if t.get("owner_group"):
+        return f"{t['id']:>4} {t['pri']:3} {t['status']} for {t['owner']} {t['title']}{waits}{last}"
     return f"{t['id']:>4} {t['pri']:3} {t['owner']:14} {t['status']:7}{pr} {t['title']}{waits}{last}"
 
 
@@ -3025,7 +3139,12 @@ def print_parked(tasks: list[dict]) -> None:
 
 def cmd_task_add(args) -> None:
     signed, sender, by = who_signs(args.sender)
-    owner = known_agent(args.owner, signed)
+    owner, group = task_owner(args.owner, signed)
+    if args.brief == "-" and args.title == ["-"]:
+        sys.exit("give the title or the brief on standard input, not both")
+    brief = brief_lines(args.brief)
+    if group and brief is None:
+        sys.exit("a task for a group needs instructions: give --brief FILE")
     title = one_line(read_text(args.title), MAX_TITLE)
     files, run = file_list(args.files) if args.files is not None else None, secrets.token_hex(6)
     with board_change() as board:
@@ -3033,6 +3152,13 @@ def cmd_task_add(args) -> None:
         board["next"] += 1
         task = {"id": tid, "pri": args.pri, "owner": owner, "title": title, "status": "open", "pr": args.pr or "",
                 "by": sender, "created": utc(), "updated": utc(), "notes": [], "run": run, **written_in(sender)}
+        if group:
+            task["owner_group"] = True
+            queue_used(board, owner)
+            if args.no_bell:
+                task["queue_quiet"] = True
+        if brief is not None:
+            task["brief"] = brief
         if args.after is not None:
             task["after"] = after_ids(args.after, tid, board["tasks"])
         if files is not None:
@@ -3040,13 +3166,15 @@ def cmd_task_add(args) -> None:
         waits = unfinished(task, board["tasks"])
         if waits:
             set_state(task, "waiting")
+        elif not group:
+            got_work(board, owner)
         board["tasks"][tid] = task
         if args.partner is not None:
             set_with(task, args.partner, board["tasks"])
         links = introduce([tid, *linked(task)], board["tasks"])
         shown = with_waits(task, board["tasks"])
         parts = {name: [f"task {tid} {state(task)}"] for name in links}
-        if owner != signed:
+        if owner != signed and not group:
             parts[owner] = [f"new task {tid} {args.pri} for you" + (f", after {', '.join(waits)}" if waits else "") + f": {title}"]
             parts[owner] += [now_holds(files)] if files else []
         messages = keep_notices(board, [
@@ -3057,6 +3185,8 @@ def cmd_task_add(args) -> None:
     if signed in links:
         print(links[signed][0])
     deliver_each(messages)
+    if group and not waits and not task.get("queue_quiet"):
+        offer_queued([owner], signed)
 
 
 def set_after(task: dict, args, tasks: dict) -> str:
@@ -3241,10 +3371,14 @@ def pass_on(tid: str, old: str, tasks: dict) -> tuple[dict[str, dict[str, list[s
                 news = "Open now"
             elif t["status"] == "blocked":
                 news = "Still blocked by hand"
-        told.setdefault(t["owner"], {}).setdefault(news, []).append(i)
-        if new == "dropped" and tid in t["after"] and t["status"] == "blocked":  # it would wait for ever
+        dropped_dependency = new == "dropped" and tid in t["after"] and t["status"] == "blocked"
+        if t.get("owner_group") and not dropped_dependency:
+            continue
+        who = t["by"] if t.get("owner_group") else t["owner"]
+        told.setdefault(who, {}).setdefault(news, []).append(i)
+        if dropped_dependency:  # it would wait for ever
             rest = [p for p in unfinished(t, tasks) if TASK_ID.fullmatch(p) and tasks[p]["status"] != "dropped"]
-            told[t["owner"]][f"To go on without it: agent-bus task update {i} --after {','.join(rest) or 'none'}"] = []
+            told[who][f"To go on without it: agent-bus task update {i} --after {','.join(rest) or 'none'}"] = []
     return told, opened
 
 
@@ -3252,13 +3386,44 @@ def cmd_task_update(args) -> str | None:
     """Update the board, or return the current owner if a guarded handoff lost its claim."""
     signed, sender, by = who_signs(args.sender)
     files, run, relinked = file_list(args.files) if args.files is not None else None, secrets.token_hex(6), False
-    word, at = users_word(args)  # it may read a long chat, so before the board is locked
+    claim = getattr(args, "claim", False)
+    auto = getattr(args, "auto", False)
+    brief = brief_lines(getattr(args, "brief", None))
+    word, at = (None, "") if claim or auto else users_word(args)  # may read a long chat
     if args.until is not None and args.status != "parked":
         sys.exit("--until goes with --status parked")
-    with board_change() as board:
-        task = board["tasks"].get(args.id) or sys.exit(f"no task {args.id}; see agent-bus task list --all")
+    with contextlib.ExitStack() as after_board, board_change() as board:
+        tasks = board["tasks"]
+        if claim:
+            cfg = config()
+            doing = [t for t in task_rows(tasks) if t["owner"] == args.owner and t["status"] == "doing" and not t.get("owner_group")]
+            if doing:
+                after_board.callback(print_claim, with_waits(min(doing, key=board_order), tasks), "already doing")
+                return None
+            task = next_task(args.owner, cfg, tasks)
+            if not task:
+                lines = ["No open task for you."]
+                for waiting in sorted(task_rows(tasks), key=board_order):
+                    if waiting["status"] == "blocked" and matches_queue(waiting, args.owner, cfg) and (needs := unfinished(waiting, tasks)):
+                        lines.append(f"{waiting['id']} {waiting['title']} waits for {', '.join(needs)}")
+                after_board.callback(print, *lines, sep="\n")
+                return None
+            args.id = task["id"]
+        else:
+            task = tasks.get(args.id) or sys.exit(f"no task {args.id}; see agent-bus task list --all")
         if hasattr(args, "held_by") and (args.held_by != task["owner"] or not is_live(task)):  # the task was moved or is no longer open
             return str(task["owner"])
+        if auto:
+            cfg = config()
+            agent = cfg["agents"].get(args.owner)
+            mine = [t for t in task_rows(tasks) if not t.get("owner_group") and t["owner"] == args.owner]
+            lead = queue_lead(task["owner"], read_local("local.json").get("orchestrators", {}))
+            if (not agent or agent != args.registration or agent.get("ping") is False or not task.get("owner_group")
+                    or task.get("queue_quiet") or args.owner == lead
+                    or not matches_queue(task, args.owner, cfg) or task["status"] != "open" or unfinished(task, tasks)
+                    or main_task(mine) or queue_mail_waits(args.owner)
+                    or any(m["to"] == args.owner and m.get("bell") is not False for m in untold(board))):
+                return str(task["owner"])
         if word is None and needs_word(task, args):
             sys.exit(f"{args.id} was parked just now, see agent-bus task show {args.id}")
         # The last word of the user wins. One sentence may put a time right, but it does not take back what it did, nor put off for ever.
@@ -3282,8 +3447,24 @@ def cmd_task_update(args) -> str | None:
             changes.append(f"{task['pri']} -> {args.pri}")
             task["pri"] = args.pri
         if args.owner and args.owner != task["owner"]:
-            changes.append(f"owner {task['owner']} -> {known_agent(args.owner, signed)}")
-            task["owner"] = args.owner
+            owner, group = task_owner(args.owner, signed)
+            changes.append(f"owner {task['owner']} -> {owner}")
+            task["owner"] = owner
+            if group:
+                task["owner_group"] = True
+                queue_used(board, owner)
+                if args.status is None and task["status"] == "doing":
+                    set_state(task, "open")
+            else:
+                task.pop("owner_group", None)
+        if brief is not None and brief != task.get("brief"):
+            task["brief"] = brief
+            task["brief_at"] = utc()
+            changes.append("updated instructions")
+        if task.get("owner_group") and task["status"] == "doing":
+            sys.exit(f"a group task needs an agent before it can be doing: {this_command()} task next")
+        if task.get("owner_group") and not task.get("brief"):
+            sys.exit("a task for a group needs instructions: give --brief FILE")
         if args.partner is not None:
             relinked = set_with(task, args.partner, board["tasks"])
             if relinked:
@@ -3296,20 +3477,25 @@ def cmd_task_update(args) -> str | None:
         if word is not None:
             task["word_at"] = at
         if not changes:
-            sys.exit("nothing to update: give --status, --pri, --owner, --after, --with, --files or --note")
+            sys.exit("nothing to update: give --status, --pri, --owner, --after, --with, --files, --brief or --note")
         text = "; ".join(changes)
         did = {f"{k}_{end}": of[k] for k in ("owner", "status") if task[k] != before[k] for end, of in (("from", before), ("to", task))}
         task["notes"].append({"ts": utc(), "by": sender, "text": by + text, "did": did, "run": run, **written_in(sender)})
         task["updated"] = utc()
         told, opened = pass_on(args.id, old, board["tasks"])
+        for i in opened:
+            if not tasks[i].get("owner_group"):
+                got_work(board, tasks[i]["owner"])
         links = introduce([args.id, *linked(task), *linked(before)], board["tasks"])
         follow = {i: dict.fromkeys(followers(i, board) + [t["owner"] for t in partners(board["tasks"][i], board["tasks"])
-                                                          if t["owner"] != board["tasks"][i]["owner"]]) for i in [args.id, *opened]}
+                                                          if not t.get("owner_group") and t["owner"] != board["tasks"][i]["owner"]]) for i in [args.id, *opened]}
         shown = [with_waits(board["tasks"][i], board["tasks"]) for i in [args.id, *opened]]
         # A notice holds only what this command was given. Titles and old values come from the bus folder, where a sandboxed
         # agent may write, and a notice can end up in the prompt of an agent outside the sandbox.
         tid, creator, owner = args.id, str(task["by"]), task["owner"]
         new = state(task)
+        if not task.get("owner_group") and new in ("open", "doing") and (owner != before["owner"] or new != old):
+            got_work(board, owner)
         again = " again" if new in ("open", "doing") and old in ("blocked", "parked", "done", "dropped") else ""
         ids = ", ".join(i for i in task.get("after", []) if TASK_ID.fullmatch(i))
         head = f"task {tid} " + (f"waits for {ids}" if new == "waiting" else new + again)
@@ -3321,22 +3507,23 @@ def cmd_task_update(args) -> str | None:
         parts: dict[str, list[str]] = {}  # one message for each agent, with everything this command means for it
         if new in TELL_CREATOR and new != old:
             parts[creator] = [head]
-        if moved or "parked" in (old, new) and new != old:  # its owner may be at work on it
+        if moved and not task.get("owner_group"):  # the dependencies may change while the task is still waiting
             parts[owner] = [head]
         former, known = before["owner"], ()
         with contextlib.suppress(OSError, ValueError):  # a name that only the board has gets into no letter
             known = config()["agents"]
-        working = before["status"] == "doing" and former in known
+        working = before["status"] == "doing" and former in known and not before.get("owner_group")
         if owner != former:
             since = how_long(task, lambda did: did.get("status_to") == "doing" or did.get("owner_to") == former)
             had = f"{former} had it in work{since and ', ' + since}: its notes say how far it is" if working else ""
-            parts.setdefault(owner, [head] if new != old else []).append(f"task {tid} is now yours, see agent-bus task show {tid}{had and '. ' + had}")
-            if former in known and signed != PINGER:  # that one hands over what a silent agent has, and tells it all at once
+            if not task.get("owner_group"):
+                parts.setdefault(owner, [head] if new != old else []).append(f"task {tid} is now yours, see agent-bus task show {tid}{had and '. ' + had}")
+            if former in known and not before.get("owner_group") and signed != PINGER:  # that one hands over what a silent agent has, and tells it all at once
                 parts.setdefault(former, [head] if new != old else []).append(
                     f"task {tid} is now with {'your user' if owner == PERSON else owner}, not with you any more{': stop there' if working else ''}")
             if had and signed == owner:
                 own_news.append(had)
-        elif owner != signed:  # whoever has it hears when others close or open it, and what one does who had it before
+        elif owner != signed and not task.get("owner_group"):  # whoever has it hears when others close or open it, and what one does who had it before
             had = (new != old or note) and how_long(task, lambda did: did.get("owner_from") == signed)
             if had or new != old and {old, new} != {"open", "doing"}:
                 parts.setdefault(owner, [head])
@@ -3347,10 +3534,10 @@ def cmd_task_update(args) -> str | None:
             parts.setdefault(name, [head])
         if signed in links:
             own_news.append(links[signed][0])
-        for name, news in told.items():
-            means = [what + (f": your {', '.join(ids)}" if ids else "") for what, ids in news.items()]
+        for name, effects in told.items():
+            means = [what + (f": your {', '.join(ids)}" if ids else "") for what, ids in effects.items()]
             parts.setdefault(name, [head]).extend(means)
-            if name == signed and set(news) != {"Open now"}:  # opened ones are printed above; nobody gets a message from themselves
+            if name == signed and set(effects) != {"Open now"}:  # opened ones are printed above; nobody gets a message from themselves
                 own_news.append("for you: " + ". ".join(means))
         if files is not None or (new, owner, task["pri"]) != (old, before["owner"], before["pri"]):  # a note alone is no news
             for name in follow[tid]:
@@ -3369,11 +3556,31 @@ def cmd_task_update(args) -> str | None:
         messages = keep_notices(board, [
             {"to": name, "sender": sender, **with_links(name, by, said, links), "topic": tid, "urgent": name in urgent,
              "says": tid if in_full and head in said else ""} for name, said in parts.items() if name != signed], run)
-    print(f"updated {task_line(shown[0])}", *(f"opened  {task_line(t)}" for t in shown[1:]), sep="\n")
+    if claim:
+        print_claim(shown[0], "claimed")
+    else:
+        print(f"updated {task_line(shown[0])}")
+    for opened_task in shown[1:]:
+        print(f"opened  {task_line(opened_task)}")
     for line in own_news:
         print(line)
     deliver_each(messages)
+    groups = [t["owner"] for t in shown[1:] if t.get("owner_group") and t["status"] == "open"]
+    if task.get("owner_group") and new == "open" and (owner != former or new != old):
+        groups.append(owner)
+    if groups:
+        offer_queued(groups, signed)
+    if new in ("done", "blocked") and new != old and signed == owner:
+        next_hint(signed)
     return None
+
+
+def cmd_task_next(args) -> None:
+    me = known_agent(reader(args.me))
+    if stranger := stranger_to(me):
+        sys.exit(f"{stranger} cannot take a task for {me}")
+    cmd_task_update(argparse.Namespace(claim=True, id=None, sender=me, owner=me, status="doing", files=None,
+                                       after=None, until=None, yes=None, partner=None, pri=None, note=None))
 
 
 def note_opened(task: dict, why: str) -> None:
@@ -3419,6 +3626,7 @@ def show_task(tid: str, place: str, until: str) -> None:
     notes = [n for n in task["notes"] if n["ts"] <= until]
     print(task_line({**task, "id": called(tid, place), "owner": called(task["owner"], place), "notes": notes}))
     print(f"added by {called(task['by'], place)} at {task['created']}; updated {task['updated']}")
+    print_brief(task, until)
     if files_of(task):
         print(f"files: {', '.join(files_of(task))}")
     together = [t for t in partners(task, tasks) if str(t.get("created")) <= until]
@@ -3933,7 +4141,8 @@ def files_text(files: list[str]) -> str:
 
 
 def map_line(t: dict) -> str:
-    return f"{t['id']} {t['status']} {clip(t.get('title'), 80)}" + (f"  [{files_text(files_of(t))}]" if files_of(t) else "")
+    held = f" for {t['owner']}" if t.get("owner_group") else ""
+    return f"{t['id']} {t['status']}{held} {clip(t.get('title'), 80)}" + (f"  [{files_text(files_of(t))}]" if files_of(t) else "")
 
 
 def now_holds(files: list[str]) -> str:
@@ -3942,7 +4151,8 @@ def now_holds(files: list[str]) -> str:
 
 def holder_names(event: str, sender: str) -> list[str]:
     """Who gets a message that is sent to a path."""
-    path, tasks = event_name(event).removeprefix("path:"), present([t for t in board_load()["tasks"].values() if files_of(t)])
+    path = event_name(event).removeprefix("path:")
+    tasks = present([t for t in board_load()["tasks"].values() if files_of(t) and not t.get("owner_group")])
     names = list(dict.fromkeys(t["owner"] for t in holders(path, tasks)))
     if names == [sender]:
         sys.exit(f"you hold path:{path} yourself")
@@ -3995,7 +4205,7 @@ def introduce(ids: list[str], tasks: dict) -> dict[str, tuple[str, bool]]:
     and partners that are new to it (who they are, their problem, their files, how to write to them). Titles come from the board, so
     a text with partners is never posted. Each task keeps who was told of whom, because a link alone does not say it: at that moment
     a partner can be closed, away or somebody else's. Whoever calls this must deliver every text: it counts as told from here on."""
-    group = present([tasks[i] for i in dict.fromkeys(ids) if is_live(tasks.get(i))])
+    group = present([tasks[i] for i in dict.fromkeys(ids) if is_live(tasks.get(i)) and not tasks[i].get("owner_group")])
     news: dict[str, tuple[list[str], dict[str, dict]]] = {}  # owner -> (its tasks, the partners that are new to one of them)
     over: dict[str, list[str]] = {}  # owner -> for each of its tasks, those that are partners no more
     for t in group:
@@ -4959,7 +5169,7 @@ def codex_history(path: Path, sid: str) -> tuple[dict, int]:
     raise ValueError  # still only the parent's history
 
 
-def codex_activity(sid: str, tree: dict, *, turn_only: bool = False) -> tuple[str, list]:
+def codex_activity(sid: str, tree: dict, *, turn_only: bool = False, allow_omitted: bool = False) -> tuple[str, list]:
     """A writer can serve many windows. Only this chat's turn and command events say whether it is working."""
     path = session_file("codex", sid)
     pid = chat_writer(path)
@@ -5034,12 +5244,12 @@ def codex_activity(sid: str, tree: dict, *, turn_only: bool = False) -> tuple[st
     version = re.match(r"(\d+)\.(\d+)", meta.get("cli_version", ""))
     if called and not reported and version and tuple(map(int, version.groups())) < (0, 174):
         raise ValueError
-    if not turn or not running and (omitted or trailing_output):
+    if not turn or not running and (trailing_output or omitted and not allow_omitted):
         raise ValueError
     return ("working" if running else "idle"), [pid, start, turn]
 
 
-def session_activity(name: str, herdr: dict, tree, *, remember: bool = False) -> dict:
+def session_activity(name: str, herdr: dict, tree, *, remember: bool = False, allow_omitted: bool = False) -> dict:
     """Use only a registration made locally with join. An uncertain match can never establish idle."""
     local = read_local("local.json")
     claude = local.get("here", {}).get(name)
@@ -5064,7 +5274,8 @@ def session_activity(name: str, herdr: dict, tree, *, remember: bool = False) ->
     except NO_ANSWER:
         return unknown
     try:
-        status, mark = claude_activity(name, running[sid], processes) if claude else codex_activity(sid, processes)
+        status, mark = (claude_activity(name, running[sid], processes) if claude
+                        else codex_activity(sid, processes, allow_omitted=allow_omitted))
     except NO_ANSWER + (AttributeError, IndexError):
         # A missing session file or an unreadable writer does not prove the process exited.
         if not claude or not saved or saved[0] != joined:
@@ -5125,8 +5336,11 @@ def now_rows(group: str | None) -> tuple[list[dict], list[str]]:
 
 def now_view(args) -> str:
     rows, missing = now_rows(args.group)
+    queued = [t for t in board_tasks() if t.get("owner_group") and t["status"] == "open" and (not args.group or t["owner"] == args.group)]
     if args.json:
-        return json.dumps({"agents": rows, "pinger": pinger_line(), "missing": missing}, indent=1, ensure_ascii=False)
+        queue_rows = [{key: task[key] for key in ("id", "pri", "status", "owner", "title")} for task in queued]
+        return json.dumps({"agents": rows, "pinger": pinger_line(), "missing": missing, **({"queued": queue_rows} if queue_rows else {})},
+                          indent=1, ensure_ascii=False)
     billed = any(r["usd"] for r in rows)  # on a subscription every cost is 0: no column then
     out = [f"{'AGENT':14} {'STATE':8} {'CTX':>4} {'COST ' if billed else '':>{8 * billed}}{'UNREAD':>6}  {'MAIN TASK':52} DOING"]
     for r in rows:
@@ -5135,7 +5349,7 @@ def now_view(args) -> str:
         ctx = "—" if r["context_pct"] is None else f"{r['context_pct']}%"
         cost = "" if not billed else "— " if r["usd"] is None else f"${r['usd']:.2f} "
         out.append(f"{r['name']:14} {r['state']:8} {ctx:>4} {cost:>{8 * billed}}{r['unread']:>6}  {clip(task, 52):52} {clip(r['doing'], 60)}".rstrip())
-    return "\n".join(out + [pinger_line()] + missing)
+    return "\n".join(out + [map_line(t) for t in queued] + [pinger_line()] + missing)
 
 
 def now_views(args) -> str:
@@ -5449,6 +5663,8 @@ class Pinger:
     def __init__(self, spec: str, dry: bool):
         self.spec, self.dry = spec, dry
         self.memory: dict[str, dict] = {}
+        self.free: dict[str, tuple[str | None, list]] = {}
+        self.queues: set[str] = set()
 
     def remember(self, name: str, mem: dict) -> None:
         self.memory[name] = mem
@@ -5460,20 +5676,140 @@ class Pinger:
         herdr = herdr_agents()
         tree = functools.cache(process_tree)
         cfg = config()
-        tasks = list(board_load()["tasks"].values())
+        board = board_load()
+        tasks = task_rows(board["tasks"])
         ask_swarm = functools.lru_cache(maxsize=None)(swarm_rows)  # at most once a pass, only when an agent gets that far
+        self.free.clear()
+        used = board.get("queue_groups")
+        self.queues = {group for group in (used if isinstance(used, list) else []) if isinstance(group, str)}
+        self.queues.update(t["owner"] for t in tasks if t.get("owner_group"))
         for name in targets(self.spec, PINGER):
             try:
                 out.append((name, self.decide(name, cfg, herdr, tasks, ask_swarm, tree)))
             except Exception as e:  # one agent's bad config or file must not stop the others' reminders
                 out.append((name, f"FAILED: {type(e).__name__}: {e}"))
+        if self.queues:
+            out.extend(self.give_work(cfg))
+            out.extend(self.tell_empty_groups(cfg))
         return out
 
-    def activity(self, name: str, agent: dict, herdr: dict, tree) -> tuple[str | None, dict]:
+    def queue_problem(self, name: str, pane: str | None, seen: dict, stretch: list, ask_swarm) -> str:
+        if not stretch[1] or seen.get("agent_status") not in ("idle", "done") or other_agent(name, seen):
+            return "no verified idle chat"
+        if queue_mail_waits(name):
+            return "mail or a question is waiting"
+        if seen.get("focused"):
+            return "its pane is focused, someone may be typing"
+        if problem := self.swarm_problem(ask_swarm(), name, pane, stretch[1]):
+            return problem
+        mem = self.memory.get(name) or ping_memory(name)
+        silent = (mem.get("silent") or {}).get("stretch")
+        if silent is not None and silent in (stretch, self.stretch(pane, seen)):
+            return "its chat was reported silent"
+        if failing_since(seen.get("agent"), stretch[1]):
+            return "its last request failed"
+        if pane:
+            return box_problem(name, pane)
+        return "a person chats in that session" if person_chats_in(quiet_panes(), "", stretch[1]) else ""
+
+    def queue_stretch(self, name: str, pane: str | None, seen: dict, tree) -> list | None:
+        stretch = self.stretch(pane, seen)
+        if not stretch or not pane or seen.get("agent") != "codex":
+            return stretch
+        # Herdr's pane row omits the Codex session. Verify the chat and its background work before counting idle time.
+        session, _ = self.pane_chat(name, seen)
+        with contextlib.suppress(*NO_ANSWER, AttributeError, IndexError):
+            status, mark = codex_activity(session, tree(), allow_omitted=True)
+            if status == "idle":
+                return [pane, session, [stretch[2], mark]]
+        return None
+
+    def give_work(self, cfg: dict) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        leads = read_local("local.json").get("orchestrators", {})
+        for task in sorted(task_rows(board_load()["tasks"]), key=board_order):
+            if not task.get("owner_group") or task["status"] != "open" or self.dry and task.get("queue_quiet"):
+                continue
+            lead = queue_lead(task["owner"], leads)
+            for name in task_groups(cfg).get(task["owner"], []):
+                if name == lead or name not in self.free or not matches_queue(task, name, cfg):
+                    continue
+                pane, stretch = self.free[name]
+                try:
+                    current = config()["agents"].get(name)
+                    if current != cfg["agents"][name]:
+                        self.free.pop(name)
+                        continue
+                    at, seen = self.activity(name, current, herdr_agents() or {}, process_tree, for_queue=True)
+                    if (at != pane or self.queue_stretch(name, at, seen, process_tree) != stretch
+                            or self.queue_problem(name, at, seen, stretch, swarm_rows)):
+                        self.free.pop(name)
+                        continue
+                    if not self.dry:
+                        args = argparse.Namespace(id=task["id"], sender=PINGER, owner=name, held_by=task["owner"],
+                                                  auto=True, registration=current, status=None, files=None, after=None,
+                                                  until=None, yes=None, partner=None, pri=None, note=None)
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            if cmd_task_update(args) is not None:
+                                continue
+                except (Exception, SystemExit) as e:
+                    self.free.pop(name)
+                    out.append((name, f"FAILED: {type(e).__name__}: {e}"))
+                    continue
+                self.free.pop(name)
+                out.append((name, f"{'WOULD GIVE' if self.dry else 'GAVE'} {task['id']} from {task['owner']}"))
+                break
+        return out
+
+    def tell_empty_groups(self, cfg: dict) -> list[tuple[str, str]]:
+        """Keep the notice and its once-per-agent record together under the board lock."""
+        if not self.free:
+            return []
+        leads = read_local("local.json").get("orchestrators", {})
+
+        def proposed(board: dict) -> tuple[dict, list[dict]]:
+            previous = board.get("empty_queues")
+            notified = dict(previous) if isinstance(previous, dict) else {}
+            tasks, messages = board["tasks"], []
+            for group, members in task_groups(cfg).items():
+                lead = queue_lead(group, leads)
+                if (group not in self.queues or not BELL_NAME.fullmatch(group) or group in cfg["agents"]
+                        or not isinstance(lead, str) or lead not in cfg["agents"] or not BELL_NAME.fullmatch(lead)):
+                    continue
+                already = notified.get(group)
+                sent = already if isinstance(already, list) else []
+                free = [name for name in dict.fromkeys(members) if name != lead and name in self.free and name not in sent and BELL_NAME.fullmatch(name)
+                        and not next_task(name, cfg, tasks) and not queue_mail_waits(name)
+                        and not main_task([t for t in task_rows(tasks) if not t.get("owner_group") and t["owner"] == name])]
+                if free:
+                    notified[group] = [*sent, *free]
+                    text = f"{len(free)} idle, nothing open for them: {', '.join(free)}"
+                    if held := next((t for t in sorted(task_rows(tasks), key=board_order) if t["status"] == "open"
+                                     and not t.get("owner_group") and t["owner"] in members and t["owner"] not in free), None):
+                        text += f". {held['id']} is still open with {held['owner']}. To offer it: agent-bus task update {held['id']} --owner {group} --brief FILE"
+                    messages.append({"to": lead, "sender": PINGER, "topic": group, "direct": False, "text": text})
+            return notified, messages
+
+        if self.dry:
+            _, messages = proposed(board_load())
+            return [(m["to"], f"WOULD TELL {m['text']}") for m in messages]
+        before = board_load()
+        notified, messages = proposed(before)
+        if not messages and notified == before.get("empty_queues", {}):
+            return []
+        with board_change() as board:
+            notified, messages = proposed(board)
+            board["empty_queues"] = notified
+            kept = keep_notices(board, messages, secrets.token_hex(6))
+        with contextlib.redirect_stdout(io.StringIO()):
+            deliver_each(kept)
+        return [(m["to"], f"TOLD {m['text']}") for m in messages]
+
+    def activity(self, name: str, agent: dict, herdr: dict, tree, *, for_queue: bool = False) -> tuple[str | None, dict]:
         pane = agent.get("pane")
         if pane:
             return pane, herdr.get(pane) or {}
-        seen = session_activity(name, herdr, tree, remember=not self.dry)
+        seen = session_activity(name, herdr, tree, remember=not self.dry, allow_omitted=for_queue)
         if "state_change_seq" in seen and seen["agent_status"] != "gone":
             seen["state_change_seq"].append(cursor(name))  # a read between passes is also activity
         return None, seen
@@ -5567,12 +5903,13 @@ class Pinger:
 
     def decide(self, name: str, cfg: dict, herdr: dict | None, tasks: list[dict], ask_swarm, tree) -> str:
         agent = cfg["agents"][name]
-        pane, seen = self.activity(name, agent, herdr or {}, tree)
+        mine = [t for t in tasks if t["owner"] == name and not t.get("owner_group")]
+        task = main_task(mine)
+        waiting_for_work = not task and bool(self.queues) and any(name in members for group, members in task_groups(cfg).items() if group in self.queues)
+        pane, seen = self.activity(name, agent, herdr or {}, tree, for_queue=waiting_for_work)
         if pane and herdr is None:
             return "skip: herdr did not answer"  # leave the pane observation untouched
-        stretch = self.stretch(pane, seen)
-        mine = [t for t in tasks if t["owner"] == name]
-        task = main_task(mine)
+        stretch = self.queue_stretch(name, pane, seen, tree) if waiting_for_work else self.stretch(pane, seen)
         mem = self.observe(name, mine, task, stretch)
         now_s = time.time()
 
@@ -5581,6 +5918,9 @@ class Pinger:
         if silent := self.report_silence(name, task, mem, seen, stretch or self.hung(name, pane, seen)):
             return silent
         if not task:
+            if (waiting_for_work and stretch and now_s - mem["idle_since"] >= QUEUE_IDLE_S
+                    and not self.queue_problem(name, pane, seen, stretch, ask_swarm)):
+                self.free[name] = pane, stretch
             return "skip: no open or doing task"
         about = mem["tasks"][task["id"]]
         if about["told"]:
@@ -5765,6 +6105,38 @@ class Pinger:
                 f"Last ping: {about.get('bell', 'unknown')}. {self.inspect(name, mem['stretch'])}")
         deliver(who, PINGER, text, topic=task["id"], bell=None)
         return f"TOLD {who} that {task['id']} is stuck"
+
+
+def offer_queued(groups: list[str], sender: str) -> None:
+    """On enqueue, try agents already known to be idle, without relying on a running watcher."""
+    cfg = config()
+    names = list(dict.fromkeys(name for group in groups for name in task_groups(cfg).get(group, [])
+                              if name in cfg["agents"] and name != sender))
+    tasks = task_rows(board_load()["tasks"])
+    busy = {t["owner"] for t in tasks if not t.get("owner_group") and t["status"] in ("open", "doing")}
+    herdr, tree = herdr_agents() or {}, functools.cache(process_tree)
+    ask_swarm = functools.cache(swarm_rows)
+    pinger = Pinger("", False)
+    for name in names:
+        agent = cfg["agents"][name]
+        if name in busy or agent.get("ping") is False:
+            continue
+        try:
+            pane, seen = pinger.activity(name, agent, herdr, tree, for_queue=True)
+            stretch = pinger.queue_stretch(name, pane, seen, tree)
+            if not stretch or seen.get("agent_status") not in ("idle", "done"):
+                continue
+            mem = ping_memory(name)
+            since = mem.get("idle_since") if mem.get("stretch") == stretch else None
+            if since is None:
+                sign = last_sign(seen.get("agent"), stretch[1])
+                since = seconds(sign) if sign else None
+            if since is not None and time.time() - since >= QUEUE_IDLE_S and not pinger.queue_problem(name, pane, seen, stretch, ask_swarm):
+                pinger.free[name] = pane, stretch
+        except (Exception, SystemExit) as e:
+            print(f"could not offer work to {name}: {plain(e)}", file=sys.stderr)
+    for name, result in pinger.give_work(cfg):
+        print(f"{name}: {result}")
 
 
 def bells_to_relay(name: str) -> list[tuple[bool, int]]:
@@ -6590,13 +6962,16 @@ def join_team(args, root: Path | None, found: dict, claude: str, codex: str) -> 
 
 # ---- a bus of before, with several projects on it --------------------------------------------------------------------
 
-def others_here(sender: str) -> dict[str, str]:
+def others_here(sender: str, project: list[str] | None = None) -> dict[str, str]:
     """The agents of the other projects on such a bus, with their main folder, until the user has said whether all are one team. Who has no
     project, such as a person outside of them all, means everybody."""
     if sender == PINGER or not mixed():
         return {}
     known = projects_of(config()["agents"])
-    ours = known[sender][0] if sender in known else project_of(folder_of_chat("", ""))[0]
+    if project:
+        ours = set(project)
+    else:
+        ours = known[sender][0] if sender in known else project_of(folder_of_chat("", ""))[0]
     theirs = {name: main for name, (marks, main) in known.items() if ours.isdisjoint(marks)}
     return theirs if len(theirs) < len(known) else {}
 
@@ -6789,6 +7164,8 @@ def finish_leaving() -> None:
             return has_it in {PERSON, *ours, *theirs} and (author if sure(author, at, project) else has_it) in ours
 
         def of_task(t: dict) -> tuple[str, str, str, object]:
+            if t.get("owner_group"):
+                return PERSON, t.get("by"), t.get("created"), t.get("project")
             owner = t.get("owner")
             own = next((n for n in reversed(t.get("notes", [])) if n.get("by") == owner), {}) if t.get("status") == "doing" else {}
             if own and sure(owner, own.get("ts"), own.get("project")):
@@ -7207,6 +7584,7 @@ SET UP (once)
 EVERY TURN (an agent)
   agent-bus read --me <you>                                   your mail, then your open tasks. Your MAIN task is the first one
                                                               that is open or doing, not blocked
+  agent-bus task next                                         take the next task ready for you or your group, with its instructions
   agent-bus task update T<n> --status doing --from <you>      when you start it
   agent-bus task update T<n> --status done --note "<result, path>" --from <you>
                                                               when it is finished; this tells whoever added it
@@ -7258,6 +7636,8 @@ EXAMPLES = {
     "wait": ["agent-bus wait --me planner"],
     "board": ["agent-bus board", "agent-bus board --all"],
     "task": ['agent-bus task add --owner builder --pri P0 --from planner "make the build faster"',
+             'agent-bus task add --owner team --pri P1 --brief work.md "test the build"',
+             'agent-bus task next --me builder',
              'agent-bus task update T4 --status blocked --note "waiting on planner: plan sent" --from builder',
              'agent-bus task add --owner tester --pri P1 --after T4 --from planner "test the build"    # opens when T4 is done',
              'agent-bus task add --owner builder --pri P1 --files shop/src/cart.py,shop/docs --from planner "the cart"',
@@ -7378,6 +7758,7 @@ def build_parser() -> argparse.ArgumentParser:
     task = commands.add_parser("task").add_subparsers(dest="task_cmd", required=True)
     p = command("add", cmd_task_add, task)
     p.add_argument("--owner", required=True)
+    p.add_argument("--brief", metavar="FILE|-", help="instructions from a file or standard input")
     p.add_argument("--pri", required=True, choices=PRIORITIES)
     p.add_argument("--pr")
     p.add_argument("--from", dest="sender")
@@ -7391,6 +7772,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--status", choices=STATUSES)
     p.add_argument("--pri", choices=PRIORITIES)
     p.add_argument("--owner")
+    p.add_argument("--brief", metavar="FILE|-", help="replace the instructions")
     p.add_argument("--after", metavar="IDS|none", help="wait until these tasks are done; none: wait no longer")
     p.add_argument("--with", dest="partner", metavar="ID|none", help="it is one problem with this task: tell both agents about each other; none: not any more")
     p.add_argument("--files", metavar="PATHS|none", help="the files and folders it holds from now on, in place of those before")
@@ -7398,6 +7780,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--until", metavar="TIME", help='with --status parked: when to look at it again, such as 2w or "2027-01-31 14:00"')
     p.add_argument("--yes", metavar="WORDS", help="for a parked task: what the user typed in this chat to allow it, word for word")
     p.add_argument("--from", dest="sender")
+    p = command("next", cmd_task_next, task)
+    p.add_argument("--me")
     p = command("list", cmd_task_list, task)
     p.add_argument("--owner")
     p.add_argument("--all", action="store_true")
@@ -7451,7 +7835,7 @@ def run_here(args) -> None:
     OWN = ROOT
     with contextlib.suppress(OSError, ValueError):  # nor does it stop this
         greet(args)
-    if args.run in (cmd_read, cmd_send, cmd_ask, cmd_answer, cmd_task_add, cmd_task_update, cmd_publish):
+    if args.run in (cmd_read, cmd_send, cmd_ask, cmd_answer, cmd_task_add, cmd_task_update, cmd_task_next, cmd_publish):
         tell_rest()
     args.run(args)
 

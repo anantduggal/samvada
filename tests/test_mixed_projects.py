@@ -108,6 +108,19 @@ class MixedProjects(Projects):
         self.assertIn("one team", lead.got[-1])
         self.assertNotRegex(lead.run("board")[0] + lead.run("join", "lead", "--here")[0], ASKED)
 
+    def test_a_group_task_stays_with_its_project_before_and_after_a_split(self):
+        w = self.before({"team": ["builder", "coder"]}, coder=self.shop, builder=self.blog)
+        coder, builder = w["coder"], w["builder"]
+        brief = self.shop / "brief.md"
+        brief.write_text("Shop instructions")
+        out, err = coder.run("task", "add", "--owner", "team", "--pri", "P1", "--brief", str(brief), "Shop work")
+        self.assertEqual(err, "")
+        self.assertIn("open for team", out)
+        self.assertIn("No open task for you", builder.run("task", "next")[0])
+        self.assertIn("shop has a bus of its own now", coder.run("join", "coder", "--here", "--bus", "own")[1])
+        self.assertIn("Shop instructions", coder.run("task", "next")[0])
+        self.assertIn("No open task for you", builder.run("task", "next")[0])
+
     def half_mixed(self):
         """claude is blog's by now, codex still shop's, and shop's claude window has no name. What it wrote before that is shop's all the same."""
         early = self.world.time.strftime("%Y-%m-%dT%H:%M:%SZ", self.world.time.gmtime(self.now - 3600))
