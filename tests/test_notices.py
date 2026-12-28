@@ -132,6 +132,12 @@ class Notices(Bus):
     def told(self):
         return {name: [r["text"] for r in self.inbox(name)[n:]] for name, n in self.before.items()}
 
+    def test_sending_mail_reads_the_unchanged_board_once(self):
+        with patch("os.open", wraps=os.open) as opened:
+            self.ok("send", "--from", "a", "--to", "c", "--no-bell", "ready")
+        self.assertEqual(self.told()["c"], ["ready"])
+        self.assertEqual(sum(os.path.basename(call.args[0]) == "board.json" for call in opened.call_args_list), 1)
+
     def finish(self, *command):
         for how in STOPPED.values():
             self.stop(how, "task", "update", "T1", "--from", "a", "--status", "done")

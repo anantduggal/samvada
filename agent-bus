@@ -2762,9 +2762,10 @@ def tell_rest() -> list[tuple[str, str]]:
     rescue_bells()
     done, told = [], set()
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        keep_what_is_due()
-    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        for m in untold(board_load()):
+        board = board_load()
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            board = keep_what_is_due(board)
+        for m in untold(board):
             if time.time() - m["at"] < TELL_REST_S and not is_gone(m.get("pid")):
                 continue
             with contextlib.suppress(Exception):  # tried again next time
@@ -3336,14 +3337,14 @@ def word_at(task: dict) -> str:
     return utc(0)
 
 
-def keep_what_is_due() -> None:
-    """The time of a parked task has come: whoever runs the next command keeps a notice for the one who asks the user, once, for tell_rest()."""
+def keep_what_is_due(board: dict) -> dict:
+    """Return the board with any newly due notices. Recheck under the lock before recording one."""
     def due(board: dict) -> list[dict]:
         return [t for i, t in board["tasks"].items() if TASK_ID.fullmatch(i) and t.get("status") == "parked" and isinstance(t.get("parked"), dict)
                 and not t["parked"].get("told") and look_again(t, board["tasks"])]
 
-    if not due(board_load()):
-        return
+    if not due(board):
+        return board
     with board_change() as board:
         tasks = due(board)
         for t in tasks:
@@ -3353,6 +3354,7 @@ def keep_what_is_due() -> None:
                                     for t in tasks for to in [lead_of_parked(t)]], secrets.token_hex(6))
         for m in board["to_tell"][-len(kept):] if kept else ():
             m["at"] -= TELL_REST_S  # nobody else is at work on it
+    return board
 
 
 def pass_on(tid: str, old: str, tasks: dict) -> tuple[dict[str, dict[str, list[str]]], list[str]]:
