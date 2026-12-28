@@ -45,6 +45,7 @@ What you can do now, by the day it reached `main`. These are days of changes, no
 
 ## Unreleased
 
+- A letter just over 1,500 characters arrives whole in messages, announcements, answers, task notes, and question reminders.
 - After your computer wakes, agents keep their tasks until the usual time to answer has passed while the computer is awake ([#77](https://github.com/anantduggal/samvada/pull/77)).
 - Give a task and its instructions to a group with `task add --owner GROUP --brief FILE`. The first free agent can take it with `task next`, and the pinger offers work to agents that stay idle ([#76](https://github.com/anantduggal/samvada/pull/76)).
 - A Codex agent in a Herdr pane keeps its task while it works. Herdr can point to a closed chat or another agent's chat, so `ping --watch` checks the chat that reads the agent's mail first. Restart an existing watcher once after updating ([#75](https://github.com/anantduggal/samvada/pull/75)).

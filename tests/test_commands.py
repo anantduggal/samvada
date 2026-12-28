@@ -24,13 +24,51 @@ class Commands(Bus):
         self.cfg["groups"]["alone"] = ["b"]
         self.save()
         for to, text, why in (("nobody", "x", "unknown agent or group 'nobody'"), ("alone", "x", "'alone' names nobody but the sender"),
-                              ("a", "x" * 1501, "keep it under 1500"), ("a", " ", "empty text")):
+                              ("a", "x" * 1660, "160 characters too many"), ("a", " ", "empty text")):
             r = self.run_bus("send", "--to", to, "--from", "b", text)
             self.assertEqual((r.returncode, why in r.stderr, self.inbox("a")), (1, True, []), r.stderr)
         self.assertIn("say who you are", self.run_bus("send", "--to", "a", "x").stderr)
         self.ok("send", "--to", "a", "--from", "b", "x" * 1500)
         self.ok("send", "--to", "a", "--from", "b", "-", stdin="from a pipe\nin two lines")
         self.assertEqual([row["text"] for row in self.inbox("a")], ["x" * 1500, "from a pipe in two lines"])
+
+    def test_send_delivers_a_letter_within_the_tolerance(self):
+        letters = ["é" * 1639 + "!", "x" * 1650]
+        for letter in letters:
+            self.ok("send", "--to", "a", "--from", "b", "--no-bell", letter)
+        self.assertEqual([row["text"] for row in self.inbox("a")], letters)
+        above = self.run_bus("send", "--to", "a", "--from", "b", "x" * 1651)
+        self.assertEqual(above.returncode, 1)
+        self.assertIn("151 characters too many", above.stderr)
+        self.assertIn("1,500", above.stderr)
+        self.assertEqual(len(self.inbox("a")), 2)
+
+    def test_a_long_task_note_reaches_the_creator_whole(self):
+        self.ok("task", "add", "--owner", "a", "--pri", "P1", "--from", "boss", "--no-bell", "work")
+        note = "x" * 1639 + "!"
+        self.ok("task", "update", "T1", "--from", "a", "--status", "blocked", "--note", note)
+        self.assertEqual(self.inbox("boss")[0]["text"], f"task T1 blocked: {note}")
+        self.assertIn(note, self.ok("task", "show", "T1"))
+
+    def test_a_task_note_over_the_tolerance_leaves_the_task_alone(self):
+        self.ok("task", "add", "--owner", "a", "--pri", "P1", "--from", "boss", "--no-bell", "work")
+        before = (self.root / "board.json").read_bytes()
+        result = self.run_bus("task", "update", "T1", "--from", "a", "--status", "blocked", "--note", "x" * 1660)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("160 characters too many", result.stderr)
+        self.assertEqual((self.root / "board.json").read_bytes(), before)
+        self.assertEqual(self.inbox("boss"), [])
+
+    def test_publish_gives_topic_letters_the_same_tolerance(self):
+        self.ok("subscribe", "topic:release", "--me", "a")
+        letters = ["x" * 1500, "x" * 1501, "x" * 1650]
+        for letter in letters:
+            self.ok("publish", "topic:release", "--from", "b", letter)
+        self.assertEqual([row["text"] for row in self.inbox("a")], letters)
+        above = self.run_bus("publish", "topic:release", "--from", "b", "x" * 1651)
+        self.assertEqual(above.returncode, 1)
+        self.assertIn("151 characters too many", above.stderr)
+        self.assertEqual(len(self.inbox("a")), 3)
 
     def test_what_peek_and_read_show(self):
         self.ok("send", "--to", "a", "--from", "b", "--urgent", "--topic", "X", "now")

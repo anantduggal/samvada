@@ -82,6 +82,44 @@ class Questions(Asking):
                 self.assertIn(why, r.stderr)
                 self.assertEqual(self.local().read_bytes(), before)
 
+    def test_a_long_answer_arrives_whole(self):
+        self.ok("ask", "--from", "a", "what now?")
+        answer = "x" * 1639 + "!"
+        self.ok("answer", "Q1", "--from", "boss", answer)
+        self.assertEqual(self.inbox("a")[0]["text"],
+                         f"answer to your question Q1: {answer} . When you have used it: agent-bus question Q1 --used --from a")
+
+    def test_an_answer_over_the_tolerance_leaves_the_question_alone(self):
+        self.ok("ask", "--from", "a", "what now?")
+        before = self.local().read_bytes()
+        result = self.run_bus("answer", "Q1", "--from", "boss", "x" * 1660)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("160 characters too many", result.stderr)
+        self.assertEqual(self.local().read_bytes(), before)
+        self.assertEqual(self.inbox("a"), [])
+
+    def test_a_long_question_arrives_whole_each_time(self):
+        question = "x" * 1639 + "?"
+        self.ok("ask", "--from", "a", question)
+        original = f'question Q1 (answer with: agent-bus answer Q1 --from boss "..."): {question}'
+        self.assertEqual(self.inbox("boss")[0]["text"], original)
+        self.ok("read", "--me", "boss")
+        self.age(301)
+        self.assertIn("Q1 again", self.look(1))
+        self.assertEqual(self.inbox("boss")[-1]["text"], f"still open: {original}")
+
+    def test_a_repeat_marks_a_question_body_that_was_cut(self):
+        self.ok("ask", "--from", "a", "what now?")
+        self.ok("read", "--me", "boss")
+        questions = json.loads(self.local().read_text())
+        questions[str(self.root.resolve())]["Q1"]["text"] = "x" * 1660
+        self.local().write_text(json.dumps(questions))
+        self.age(301)
+        self.assertIn("Q1 again", self.look(1))
+        question = "x" * 1649 + "…"
+        self.assertEqual(self.inbox("boss")[-1]["text"],
+                         f'still open: question Q1 (answer with: agent-bus answer Q1 --from boss "..."): {question}')
+
     def test_an_unanswered_question_is_repeated(self):
         self.ok("ask", "--from", "a", "x")
         self.assertEqual(self.look(1), "")

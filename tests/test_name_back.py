@@ -348,6 +348,14 @@ class NameBack(Shop):
                     self.run_bus(*command, env={"CLAUDE_CODE_SESSION_ID": sid(1), "AGENT_BUS_NAME": sender}, may_fail=command[0] == "ask")  # it cannot ask itself
                     self.assertEqual(["(ci) " in m["text"] for m in self.inbox("helper")[before:]], [True] * heard)
 
+    def test_a_script_question_keeps_its_full_body_and_sender_label(self):
+        helper = Window(self, 1).join("helper")
+        body = "x" * 1649 + "?"
+        result = self.run_bus("ask", "--to", "boss", "--from", "automation", body, env={"CLAUDE_CODE_SESSION_ID": sid(helper.chat)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.inbox("boss")[0]["text"],
+                         f'question Q1 (answer with: agent-bus answer Q1 --from boss "..."): (automation) {body}')
+
 
 class Codex(Shop):
     """A Codex chat has no process of its own: it is open while somebody writes its log."""

@@ -371,7 +371,7 @@ MUTANTS = [
     ('a name that nobody has', 'me != PERSON and (known := agent_here())', 'False and (known := agent_here())', ['test_a_name_that_nobody_has']),
     ('the made-up name stays in the text', 'return me, known, f"({me}) "', 'return me, known, ""', ['test_a_name_that_nobody_has']),
     ('the made-up name in a task', '{"text": by + ', '{"text": ', ['test_a_script_in_the_agents_own_shell_reaches_that_agent']),
-    ('the made-up name in a question', 'one_line(by + read_text(args.text), 1200)\n    if args.options', 'one_line(read_text(args.text), 1200)\n    if args.options', ['test_a_script_in_the_agents_own_shell_reaches_that_agent']),
+    ('the made-up name in a question', 'new_question(sender, to, text, attribution=by)', 'new_question(sender, to, text)', ['test_a_script_in_the_agents_own_shell_reaches_that_agent']),
     ('the made-up name in an event', '        text = by + text\n', '', ['test_a_script_in_the_agents_own_shell_reaches_that_agent']),
     ('a script tells its own agent: a group', 'targets(here, signed)', 'targets(here, sender)', ['test_a_script_in_the_agents_own_shell_reaches_that_agent']),
     ('a script tells its own agent: an event', 'told.pop(signed, None)', 'told.pop(sender, None)', ['test_a_script_in_the_agents_own_shell_reaches_that_agent']),
