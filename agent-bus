@@ -3185,8 +3185,9 @@ def queue_used(board: dict, group: str) -> None:
 def got_work(board: dict, name: str) -> None:
     board.pop("empty_queues", None)
     entries = board.get("standstill", {})
-    for key in [k for k in entries if k.startswith(f"idle:{name}:")]:
-        del entries[key]
+    if isinstance(entries, dict):
+        for key in [k for k in entries if k.startswith(f"idle:{name}:")]:
+            del entries[key]
 
 
 def task_line(t: dict) -> str:
@@ -3372,10 +3373,12 @@ def standstill_receipts(pending: dict) -> dict:
     """Prove a particular letter was read by finding its marker below the recipient's cursor."""
     received = {}
     for to, letters in pending.items():
-        read = cursor(to)
-        first = min(letters.values(), default=read)
-        if read > first:
-            received[to] = {row.get("once") for n, row in all_mail(to, first)[1] if n <= read and row.get("once") in letters}
+        with contextlib.suppress(OSError, ValueError):  # an unreadable cursor proves no receipt for this recipient
+            read = cursor(to)
+            first = min(letters.values(), default=read)
+            if read > first:
+                received[to] = {mark for n, row in all_mail(to, first)[1]
+                                if n <= read and isinstance(mark := row.get("once"), str) and mark in letters}
     return received
 
 
@@ -3461,7 +3464,10 @@ def standstill_letters(board: dict, run: str, idle: dict | None = None, opened: 
         topic = "STANDING WORK" if lead else "TASK WAIT"
         kept = keep_notices(board, [{"to": to, "sender": PINGER, "text": "\n".join(line for line, _ in lines),
                                      "topic": topic, "urgent": True}], run)
-        pending.setdefault(to, {})[kept[0]["once"]] = cursor(to)
+        after = 0
+        with contextlib.suppress(OSError, ValueError):
+            after = cursor(to)
+        pending.setdefault(to, {})[kept[0]["once"]] = after
         if lead:
             lead_times[to] = now
         messages.extend(kept)
@@ -4280,7 +4286,7 @@ def dialog_text(screen: str, provider: str = "") -> tuple[str, str, str]:
         # Codex panels need no rule above the heading. Only read from a recognised dialog heading.
         heads = [i for i in range(first) if re.match(
             r"^(Would you like to (run|send|make|grant)\b|Do you want to approve network access\b|"
-            r"Codex cannot display this form from\b)", rows[i], re.I)]
+            r"Allow this command\?|Codex cannot display this form from\b)", rows[i], re.I)]
         if not heads:
             return "its text could not be read", "", ""
         top = heads[-1] - 1
@@ -6178,11 +6184,15 @@ class Pinger:
             pending = standstill_pending(board)
         with contextlib.redirect_stdout(io.StringIO()):
             deliver_each(kept)
+        out = [(m["to"], f"NOTICE queued for reading: {m['text']}") for m in kept]
         fresh = {m["to"] for m in kept}
         for to in pending.keys() - fresh:
-            if any(row.get("once") in pending[to] for row in unread(to)):
-                ring(to, True, repeat=True)
-        return [(m["to"], f"TOLD {m['text']}") for m in kept]
+            try:
+                if any(isinstance(mark := row.get("once"), str) and mark in pending[to] for row in unread(to)):
+                    ring(to, True, repeat=True)
+            except (OSError, ValueError) as e:
+                out.append((to, f"FAILED to ring for a notice: {plain(e)}"))
+        return out
 
     def activity(self, name: str, agent: dict, herdr: dict, tree, *, for_queue: bool = False) -> tuple[str | None, dict]:
         pane = agent.get("pane")
