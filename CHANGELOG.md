@@ -45,7 +45,7 @@ What you can do now, by the day it reached `main`. These are days of changes, no
 
 ## Unreleased
 
-- An agent that stops says what it waits for, and whoever it waits for hears it. An agent with nothing to do is never forgotten.
+- An agent that stops says what it waits for, and whoever it waits for hears it. An agent with nothing to do is never forgotten ([#81](https://github.com/anantduggal/samvada/pull/81)).
 
 - Claude Code can listen for mail after each turn with `join NAME --here --claude-hooks yes`. Mail wakes it with a Claude Code reminder, and urgent mail can also reach it after its next tool ([#80](https://github.com/anantduggal/samvada/pull/80)).
 - Reading and sending mail takes less work on a large task board. The bus checks parked tasks and pending notices together ([#79](https://github.com/anantduggal/samvada/pull/79)).
