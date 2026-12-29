@@ -6226,7 +6226,8 @@ class Pinger:
                 session, joined = self.pane_chat(name, seen)
                 if joined and session and not person_chats_in(quiet_panes(), pane, session):
                     with contextlib.suppress(*NO_ANSWER, AttributeError, IndexError):
-                        if codex_activity(session, tree(), turn_only=True)[0] == "working":
+                        if (codex_activity(session, tree(), turn_only=True)[0] == "working"
+                                and not box_problem(name, pane)):
                             # A pane can look idle during an open turn. Let the normal silence check inspect it.
                             seen = {**seen, "agent_status": "working"}
             return pane, seen
