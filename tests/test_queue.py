@@ -252,7 +252,7 @@ class Queue(Bus):
         self.save()
         self.aged()
         self.ok("ping", "--to", "g")
-        self.assertEqual([m["text"] for m in self.inbox("a")], ["1 idle, nothing open for them: b"])
+        self.assertEqual([m["text"] for m in self.inbox("a")], ["b idle for 2 min, nothing open for them"])
 
     def test_mail_is_read_even_when_the_config_is_damaged(self):
         self.queue()
@@ -340,31 +340,98 @@ print(bus.Pinger("g", False).run())
         self.assertIn("GAVE T1", self.queue())
         self.assertEqual(self.tasks()["T1"]["owner"], "b")
 
-    def test_the_lead_hears_once_per_agent_until_it_gets_work(self):
+    def test_a_led_agent_cannot_block_without_naming_a_wait(self):
         self.ok("join", "boss", "--leads", "g")
-        self.aged()
-        self.ok("ping", "--to", "g")
-        self.assertEqual(self.inbox("boss"), [], "a group with no queue stays quiet")
-        self.queue()
-        self.ok("task", "next", "--me", "a")
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", "review")
+        before = self.tasks()["T1"]
+        result = self.run_bus("task", "update", "T1", "--from", "a", "--status", "blocked", "--note", "waiting")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--on", result.stderr)
+        self.assertIn("--after", result.stderr)
+        self.assertEqual(self.tasks()["T1"], before)
+
+    def test_a_progress_letter_does_not_release_a_wait_or_prevent_other_work(self):
+        self.ok("join", "boss", "--leads", "g")
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P0", "first review")
+        self.ok("task", "update", "T1", "--from", "a", "--status", "blocked", "--on", "b", "--note", "review")
+        self.assertTrue(any("T1" in letter["text"] for letter in self.inbox("b")))
+        self.ok("send", "--from", "b", "--to", "a", "--topic", "T1", "I am working on it")
         self.ok("read", "--me", "a")
-        self.ok("task", "update", "T1", "--from", "a", "--status", "done")
-        self.ok("ping", "--to", "g", "--dry-run")
+        self.queue("other work")
+        self.assertIn("T2", self.ok("task", "next", "--me", "a"))
+        self.assertEqual(self.tasks()["T1"]["status"], "blocked")
+        self.ok("task", "update", "T1", "--from", "b", "--status", "open")
+        self.assertEqual(self.tasks()["T1"]["status"], "open")
+        self.assertIn("T2", self.ok("task", "next", "--me", "a"))
+        self.assertTrue(any("T1" in letter["text"] and "open" in letter["text"] for letter in self.inbox("a")))
+
+    def test_the_lead_hears_again_about_idle_agents_without_a_queue(self):
+        self.ok("join", "boss", "--leads", "g")
         self.ok("ping", "--to", "g")
-        self.state["agents"][0]["state_change_seq"] += 1
+        self.set_clock(self.now + 120)
+        self.ok("ping", "--to", "g")
+        first = self.inbox("boss")
+        self.assertEqual(len(first), 1)
+        self.assertIn("a", first[0]["text"])
+        self.assertIn("b", first[0]["text"])
+        self.ok("read", "--me", "boss")
+        self.set_clock(self.now + 600)
+        self.ok("ping", "--to", "g")
+        self.assertEqual(len(self.inbox("boss")), 2)
+
+    def test_waiting_letters_are_batched_and_only_read_letters_count(self):
+        self.ok("join", "boss", "--leads", "g")
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P0", "first review")
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P0", "second review")
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P0", "third review")
+        for tid in ("T1", "T2", "T3"):
+            self.ok("task", "update", tid, "--from", "a", "--status", "blocked", "--on", "b", "--note", "Say READY")
+        self.assertEqual(len(self.inbox("boss")), 1)
+        self.assertIn("notice unread", self.ok("now"))
+        self.assertEqual(len([m for m in self.inbox("b") if m["topic"] == "TASK WAIT"]), 3)
+        self.assertNotEqual(self.run_bus("answer", "T1", "--from", "a", "READY").returncode, 0)
+        self.assertNotEqual(self.run_bus("answer", "T1", "--from", "b", "working").returncode, 0)
+        self.set_clock(self.now + 60)
+        self.ok("ping", "--to", "g")
+        self.assertEqual(len(self.inbox("boss")), 2)
+        self.assertIn("T2", self.inbox("boss")[-1]["text"])
+        self.assertIn("T3", self.inbox("boss")[-1]["text"])
+        self.ok("read", "--me", "boss")
+        self.ok("read", "--me", "b")
+        self.assertNotIn("notice unread", self.ok("now"))
+        self.ok("answer", "T1", "--from", "b", "READY")
+        self.assertEqual(self.tasks()["T1"]["status"], "open")
+        self.assertEqual(self.tasks()["T2"]["status"], "blocked")
+        self.set_clock(self.now + 900)
+        self.ok("ping", "--to", "g")
+        self.assertEqual(len(self.inbox("boss")), 3)
+        self.assertIn("T2", self.inbox("boss")[-1]["text"])
+        self.assertNotIn("T1", self.inbox("boss")[-1]["text"])
+
+    def test_an_unread_wait_in_a_persons_pane_stays_pending(self):
+        self.ok("join", "boss", "--leads", "g", "--quiet-pane", "w1:p2")
+        self.cfg["agents"]["boss"]["pane"] = "w1:p2"
         self.save()
-        self.aged()
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P0", "first review")
+        self.ok("task", "update", "T1", "--from", "a", "--status", "blocked", "--on", "boss", "--note", "review")
+        self.assertIn("boss (1)", self.ok("now"))
+        self.ok("read", "--me", "boss", "--keep")
+        self.assertIn("boss (1)", self.ok("now"))
+        self.set_clock(self.now + 900)
         self.ok("ping", "--to", "g")
-        notes = [m["text"] for m in self.inbox("boss") if "nothing open for them" in m["text"]]
-        self.assertEqual(notes, ["2 idle, nothing open for them: a, b"])
-        self.queue("the next one")
-        self.ok("task", "next", "--me", "a")
-        self.ok("read", "--me", "a")
-        self.ok("task", "update", "T2", "--from", "a", "--status", "done")
+        self.assertEqual(self.bells(), [])
+        self.assertIn("boss (2)", self.ok("now"))
+        self.ok("read", "--me", "boss")
+        self.assertNotIn("notice unread", self.ok("now"))
+
+    def test_status_shows_a_legacy_wait_even_without_a_queue(self):
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", "review")
+        self.ok("task", "update", "T1", "--from", "a", "--status", "blocked", "--note", "old manual hold")
+        self.ok("join", "boss", "--leads", "g")
         self.ok("ping", "--to", "g")
-        notes = [m["text"] for m in self.inbox("boss") if "nothing open for them" in m["text"]]
-        self.assertEqual(notes[-1], "1 idle, nothing open for them: a")
-        self.assertEqual(len(notes), 2)
+        self.assertRegex(self.ok("now", "--group", "g").splitlines()[0], r"0 working, 1 waiting.*nobody named.*1 free")
+        self.assertIn("T1 waits for: nobody named since", self.ok("who"))
+        self.assertIn("waits for: nobody named", self.inbox("boss")[0]["text"])
 
 
 cases(Queue, "does_not_assign_to_an_agent_who_is", Queue.passes_over, {

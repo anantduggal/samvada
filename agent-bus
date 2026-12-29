@@ -53,7 +53,7 @@ Task board (one shared list of priorities and tasks)
         --no-bell leaves the task notice for the next read without ending a wait or ringing later
   agent-bus task list [--owner NAME] [--all|--parked]                open tasks (all statuses with --all)
   agent-bus task next [--me NAME]                                      take the next available task and read its instructions
-  agent-bus task update ID [--status open|doing|blocked|done|dropped] [--pri P] [--owner NAME|GROUP] [--after IDS|none]
+  agent-bus task update ID [--status open|doing|blocked|done|dropped] [--pri P] [--owner NAME|GROUP] [--after IDS|none | --on NAME]
                         [--with ID|none] [--files PATHS|none] [--brief FILE|-] [--note TEXT] [--from NAME] [--yes "WORDS"]
   agent-bus task update ID --status parked --until TIME|--after IDS --note WHY --yes "WORDS"
         not now: it leaves the list, and the lead is told when to look again. Only the user parks a task, and only the user
@@ -2921,6 +2921,16 @@ def cmd_peek(args) -> None:
     print(f"{len(new)} unread for {me}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) if counts else ""))
 
 
+def wait_started(task: dict) -> str:
+    return task.get("wait_since") or next((note["ts"] for note in reversed(task.get("notes", []))
+                                           if (note.get("did") or {}).get("status_to") == "blocked"), task["updated"])
+
+
+def agent_waits(name: str, tasks: list[dict]) -> list[dict]:
+    return [{"task": t["id"], "for": t["waits"] or ["nobody named"], "since": wait_started(t)}
+            for t in tasks if t["owner"] == name and t["status"] == "blocked" and not t.get("owner_group")]
+
+
 def cmd_who(args) -> None:
     cfg = config()
     tasks = board_tasks()
@@ -2946,6 +2956,8 @@ def cmd_who(args) -> None:
         print(f"{name:16} pane={pane:8} bell_s={bell_interval(agent, queued=queued)} urgent_s={bell_interval(agent, urgent=True, queued=queued and pane == 'none')} "
               f"unread={waiting} tasks={live}{state}")
         mine = [t for t in tasks if t["owner"] == name]
+        for wait in agent_waits(name, mine):
+            print(f"    {wait['task']} waits for: {', '.join(wait['for'])} since {wait['since']}")
         for t in ([t for t in mine if files_of(t)] or [main_task(mine)]) if claims else ():
             if t:
                 print(f"    {map_line(t)}")
@@ -2999,7 +3011,12 @@ def with_waits(t: dict, tasks: dict) -> dict:
     """A copy to show, with "waits": the tasks that hold it up and who has them."""
     ids = unfinished(t, tasks) if t["status"] == "blocked" else []
     said = {i: tasks[i]["status"] if tasks[i]["status"] in ("dropped", "parked") else tasks[i]["owner"] for i in ids}
-    return {**t, "waits": [f"{i} ({who})" for i, who in said.items()], "due": t["status"] == "parked" and look_again(t, tasks)}
+    waits = [f"{i} ({who})" for i, who in said.items()]
+    if t["status"] == "blocked":
+        on = t.get("wait_on")
+        if isinstance(on, str) and BELL_NAME.fullmatch(on):
+            waits.append(on)
+    return {**t, "waits": waits, "due": t["status"] == "parked" and look_again(t, tasks)}
 
 
 def look_again(t: dict, tasks: dict) -> bool:
@@ -3032,6 +3049,8 @@ def state(t: dict) -> str:
 
 def set_state(t: dict, new: str) -> None:
     t.pop("waiting", None)
+    t.pop("wait_on", None)
+    t.pop("wait_word", None)
     t["status"] = "blocked" if new == "waiting" else new
     if new == "waiting":
         t["waiting"] = True
@@ -3164,10 +3183,10 @@ def queue_used(board: dict, group: str) -> None:
 
 
 def got_work(board: dict, name: str) -> None:
-    notified = board.get("empty_queues")
-    for members in notified.values() if isinstance(notified, dict) else ():
-        if isinstance(members, list) and name in members:
-            members[:] = [member for member in members if member != name]
+    board.pop("empty_queues", None)
+    entries = board.get("standstill", {})
+    for key in [k for k in entries if k.startswith(f"idle:{name}:")]:
+        del entries[key]
 
 
 def task_line(t: dict) -> str:
@@ -3236,6 +3255,8 @@ def cmd_task_add(args) -> None:
             set_state(task, "waiting")
         elif not group:
             got_work(board, owner)
+        if waits and not group and orchestrator_of(owner):
+            task["wait_since"] = utc()
         board["tasks"][tid] = task
         if args.partner is not None:
             set_with(task, args.partner, board["tasks"])
@@ -3249,6 +3270,8 @@ def cmd_task_add(args) -> None:
             {"to": name, "sender": sender, **with_links(name, by, said, links), "topic": tid, "bell": not args.no_bell,
              "urgent": name == owner and args.pri in AT_ONCE and not waits, "says": tid if name == owner else ""}
             for name, said in parts.items() if name != signed], run)
+        if task.get("wait_since"):
+            messages.extend(standstill_letters(board, run))
     print(f"added {task_line(shown)}")
     if signed in links:
         print(links[signed][0])
@@ -3285,6 +3308,169 @@ def set_status(task: dict, new: str, tasks: dict) -> str:
         gone, task["after"] = task["after"], []  # somebody goes on without waiting
         return f"{old} -> {new}, no longer after {', '.join(gone)}"
     return f"{old} -> {state(task)}"
+
+
+def wait_releasers(task: dict, tasks: dict) -> set[str]:
+    people = {tasks[i]["owner"] for i in unfinished(task, tasks)}
+    on = task.get("wait_on")
+    if isinstance(on, str) and BELL_NAME.fullmatch(on):
+        people.add(on)
+    return people
+
+
+def update_wait(task: dict, args, tasks: dict, signed: str, lead: str | None) -> tuple[str, str]:
+    """Change a named wait under the same lock as the rest of the task."""
+    on = getattr(args, "on", None)
+    if on and (args.status != "blocked" or args.after is not None or not args.note):
+        sys.exit("--on NAME goes with --status blocked and --note WHY, without --after")
+    if on:
+        known_agent(on)
+        if on == task["owner"] or on == args.owner:
+            sys.exit("name another agent with --on")
+    if (lead or task.get("wait_on")) and task["status"] == "blocked" and wait_releasers(task, tasks):
+        releases = args.status not in (None, "blocked")
+        replaces = args.after is not None or on is not None
+        if (releases or replaces) and signed not in {lead, *wait_releasers(task, tasks)}:
+            sys.exit(f"only the agent it waits for{f' or {lead}' if lead else ''} can release {task['id']}")
+        if args.after is not None and args.status != "open" and not any(
+                tasks[i]["status"] != "done" for i in after_ids(args.after, task["id"], tasks)):
+            sys.exit(f"release {task['id']} with --status open")
+        if releases and args.status != "open":
+            sys.exit(f"release {task['id']} with --status open first")
+    moved = set_after(task, args, tasks) if args.after is not None and args.status != "parked" else ""
+    if lead and args.status == "blocked" and not on and not unfinished(task, tasks) and not (task.get("wait_on") and args.after is None):
+        sys.exit("say what it waits for: --after T4 or --on NAME --note WHY")
+    if on:
+        task["after"] = []
+        set_state(task, "blocked")
+        task["wait_on"] = on
+        match = re.search(r'(?:^|[.!?]\s+)say ["\']?([\w-]+)["\']?(?:[.!?]|$)', args.note.strip(), re.IGNORECASE)
+        task["wait_word"] = match[1] if match else ""
+        return f"waits for {on}", ""
+    if lead and unfinished(task, tasks) and (args.status == "blocked" or args.after is not None and args.status is None):
+        old = state(task)
+        set_state(task, "waiting")
+        return moved, f"{old} -> waiting" if old != "waiting" else ""
+    if lead and args.status == "open" and task["status"] == "blocked" and unfinished(task, tasks):
+        task["after"] = []
+    return moved, set_status(task, args.status, tasks) if args.status and args.status != "parked" else ""
+
+
+WAIT_REMINDERS = (900, 1800, 3600)
+IDLE_REMINDERS = (600, 1200, 2400, 3600)
+
+
+def standstill_pending(board: dict) -> dict:
+    records = board.get("standstill_unread")
+    if not isinstance(records, dict):
+        return {}
+    return {name: {mark: after for mark, after in letters.items() if re.fullmatch("[0-9a-f]{12}", mark) and type(after) is int and after >= 0}
+            for name, letters in records.items() if BELL_NAME.fullmatch(name) and isinstance(letters, dict)}
+
+
+def standstill_receipts(pending: dict) -> dict:
+    """Prove a particular letter was read by finding its marker below the recipient's cursor."""
+    received = {}
+    for to, letters in pending.items():
+        read = cursor(to)
+        first = min(letters.values(), default=read)
+        if read > first:
+            received[to] = {row.get("once") for n, row in all_mail(to, first)[1] if n <= read and row.get("once") in letters}
+    return received
+
+
+def standstill_unread(pending: dict, received: dict) -> dict:
+    remaining = {to: {mark: after for mark, after in letters.items() if mark not in received.get(to, ())} for to, letters in pending.items()}
+    return {name: letters for name, letters in remaining.items() if letters}
+
+
+def standstill_letters(board: dict, run: str, idle: dict | None = None, opened: tuple = (), received: dict | None = None) -> list[dict]:
+    """Batch lead news under the board lock. Keep delivery and reading as separate events."""
+    now = time.time()
+    agents = config()["agents"]
+    previous = board.get("standstill", {})
+    entries = previous if isinstance(previous, dict) else {}
+    candidates, grouped, messages = {}, {}, []
+
+    def prepare(kind, subject, to, lead, line, since, delays):
+        if to not in agents or not BELL_NAME.fullmatch(to):
+            return
+        key = f"{kind}:{subject}:{to}"
+        previous_entry = entries.get(key, {})
+        if (not isinstance(previous_entry, dict) or previous_entry.get("since") != since
+                or type(previous_entry.get("count")) is not int or not isinstance(previous_entry.get("last"), (int, float))):
+            previous_entry = {"since": since, "last": 0, "count": 0}
+        candidates[key] = previous_entry
+        count = previous_entry["count"]
+        if not count or delays and now - previous_entry["last"] >= delays[min(count - 1, len(delays) - 1)]:
+            grouped.setdefault((to, lead), []).append((line, previous_entry))
+
+    tasks = board["tasks"]
+    for task in task_rows(tasks):
+        if task["status"] != "blocked" or task.get("owner_group"):
+            continue
+        lead = orchestrator_of(task["owner"])
+        if not lead and not task.get("wait_on"):
+            continue
+        waiting = with_waits(task, tasks)["waits"]
+        note = clip(clean(task.get("wait_note", "")), MAX_TITLE)
+        who, tid = task["owner"], task["id"]
+        if who not in agents or not BELL_NAME.fullmatch(who):
+            continue
+        about = f"{tid}, {clip(clean(task['title']), 140)}"
+        since = wait_started(task)
+        recipients = wait_releasers(task, tasks) & agents.keys()
+        if waiting:
+            for to in sorted(recipients - {lead}):
+                prepare("wait", tid, to, False, f"{who} waits for you: {about}" + (f" — {note}" if note else ""), since, WAIT_REMINDERS)
+        names = ", ".join(waiting) if waiting else "nobody named"
+        lead_line = f"{who} waits for: {names} ({about})" + (f" — {note}" if note else "")
+        if lead in recipients:
+            lead_line = f"{who} waits for you: {about}" + (f" — {note}" if note else "")
+        prepare("wait", tid, lead, True, lead_line, since, WAIT_REMINDERS)
+
+    for name, since in (idle or {}).items():
+        if lead := orchestrator_of(name):
+            prepare("idle", name, lead, True, f"{name} idle for {age(now - since)}, nothing open for them", since, IDLE_REMINDERS)
+    for key, entry in entries.items():
+        kind, _, rest = key.partition(":")
+        if kind != "idle" or key in candidates:
+            continue
+        name, _, lead = rest.partition(":")
+        if name in agents and agents[name].get("ping") is not False and orchestrator_of(name) == lead:
+            candidates[key] = entry
+
+    for tid in opened:
+        task = tasks[tid]
+        if not task.get("owner_group"):
+            prepare("wake", tid, task["owner"], False, f"task {tid} open again", now, ())
+
+    board["standstill"] = candidates
+    if not candidates:
+        board.pop("standstill", None)
+    sent = board.get("last_standstill_letter", {})
+    lead_times = {name: at for name, at in sent.items() if name in agents and isinstance(at, (int, float)) and now - at < 60} if isinstance(sent, dict) else {}
+    unread_notices = standstill_unread(standstill_pending(board), received or {})
+    pending = {name: letters for name, letters in unread_notices.items() if name in agents}
+
+    for (to, lead), lines in grouped.items():
+        if lead and to in lead_times:
+            continue
+        for _, entry in lines:
+            entry.update(last=now, count=entry["count"] + 1)
+        topic = "STANDING WORK" if lead else "TASK WAIT"
+        kept = keep_notices(board, [{"to": to, "sender": PINGER, "text": "\n".join(line for line, _ in lines),
+                                     "topic": topic, "urgent": True}], run)
+        pending.setdefault(to, {})[kept[0]["once"]] = cursor(to)
+        if lead:
+            lead_times[to] = now
+        messages.extend(kept)
+    for key, value in (("last_standstill_letter", lead_times), ("standstill_unread", pending)):
+        if value:
+            board[key] = value
+        else:
+            board.pop(key, None)
+    return messages
 
 
 def until_when(t: dict) -> str:
@@ -3501,8 +3687,13 @@ def cmd_task_update(args) -> str | None:
             ask_the_user(task, args, f"What they said with {clip(args.yes, 60)!r} has been done. ")
         before, old = dict(task), state(task)
         parking = args.status == "parked"
-        moved = set_after(task, args, board["tasks"]) if args.after is not None and not parking else ""
-        changes = [c for c in (moved, park(task, args, sender, board["tasks"]) if parking else set_status(task, args.status, board["tasks"]) if args.status else "") if c]
+        if hasattr(args, "answer") and (task["status"] != "blocked" or not task.get("wait_word") or args.answer != task["wait_word"]):
+            sys.exit(f"{args.id} needs its exact release word or task update --status open")
+        lead = None
+        if args.status == "blocked" or args.after is not None or task["status"] == "blocked":
+            lead = orchestrator_of(task["owner"]) or (orchestrator_of(args.owner) if args.owner else None)
+        moved, status_change = update_wait(task, args, tasks, signed, lead)
+        changes = [c for c in (moved, park(task, args, sender, tasks) if parking else status_change) if c]
         if task["status"] != "parked":
             task.pop("parked", None)
         if files and task["status"] not in LIVE:
@@ -3551,6 +3742,10 @@ def cmd_task_update(args) -> str | None:
         did = {f"{k}_{end}": of[k] for k in ("owner", "status") if task[k] != before[k] for end, of in (("from", before), ("to", task))}
         task["notes"].append({"ts": utc(), "by": sender, "text": by + text, "did": did, "run": run, **written_in(sender)})
         task["updated"] = utc()
+        if (lead or task.get("wait_on")) and task["status"] == "blocked" and not task.get("owner_group") and (
+                before["status"] != "blocked" or moved or task["owner"] != before["owner"]):
+            task["wait_since"] = task["updated"]
+            task["wait_note"] = clip(note, MAX_TITLE)
         told, opened = pass_on(args.id, old, board["tasks"])
         for i in opened:
             if not tasks[i].get("owner_group"):
@@ -3574,7 +3769,7 @@ def cmd_task_update(args) -> str | None:
         head += f". {now_holds(files)}" if files is not None else ""
         own_news: list[str] = []
         parts: dict[str, list[str]] = {}  # one message for each agent, with everything this command means for it
-        if new in TELL_CREATOR and new != old:
+        if new in TELL_CREATOR and new != old and not (new in ("waiting", "blocked") and creator == lead):
             parts[creator] = [head]
         if moved and not task.get("owner_group"):  # the dependencies may change while the task is still waiting
             parts[owner] = [head]
@@ -3615,7 +3810,10 @@ def cmd_task_update(args) -> str | None:
             for name in follow[i]:
                 if name != board["tasks"][i]["owner"]:
                     parts.setdefault(name, []).append(f"task {i} open")
-        urgent = {board["tasks"][i]["owner"] for i in opened if board["tasks"][i]["pri"] in AT_ONCE}
+        wakes = [i for i in opened if tasks[i].get("wait_since")]
+        if new == "open" and old in ("blocked", "waiting") and (lead or before.get("wait_on")):
+            wakes.append(tid)
+        urgent = {board["tasks"][i]["owner"] for i in opened if i not in wakes and board["tasks"][i]["pri"] in AT_ONCE}
         if owner != former and task["pri"] in AT_ONCE and new != "waiting":
             urgent.add(owner)
         if owner != former and working and former in parts:  # each minute that it goes on is lost
@@ -3624,7 +3822,10 @@ def cmd_task_update(args) -> str | None:
         in_full = not relinked and (new == "waiting" or task.get("after", []) == before.get("after", []))
         messages = keep_notices(board, [
             {"to": name, "sender": sender, **with_links(name, by, said, links), "topic": tid, "urgent": name in urgent,
-             "says": tid if in_full and head in said else ""} for name, said in parts.items() if name != signed], run)
+             "says": tid if in_full and head in said else ""} for name, said in parts.items() if name != signed
+            and not (name == owner and wakes == [tid] and said == [head])], run)
+        if wakes or task.get("wait_since") and (new != old or moved or owner != former):
+            messages.extend(standstill_letters(board, run, opened=wakes))
     if claim:
         print_claim(shown[0], "claimed")
     else:
@@ -3639,7 +3840,7 @@ def cmd_task_update(args) -> str | None:
         groups.append(owner)
     if groups:
         offer_queued(groups, signed)
-    if new in ("done", "blocked") and new != old and signed == owner:
+    if new in ("done", "blocked", "waiting") and new != old and signed == owner:
         next_hint(signed)
     return None
 
@@ -3731,7 +3932,7 @@ def question_change(questions: dict, qid: str, **new) -> dict:
 
 
 def new_question(sender: str, to: str, text: str, pane: str | None = None, dialog: list | None = None, short: str = "",
-                 *, attribution: str = "") -> dict | None:
+                 *, attribution: str = "", provider: str = "") -> dict | None:
     """Record a question. One dialog is one question, however many pingers or passes see it, also after a --close by hand."""
     with local_change("questions.json") as questions:
         if dialog and any(q["dialog"] == dialog for q in questions.values()):
@@ -3741,7 +3942,7 @@ def new_question(sender: str, to: str, text: str, pane: str | None = None, dialo
             if q["state"] in ("used", "closed") and not q["dialog"] and time.time() - seconds(q["updated"]) > FORGET_S:
                 del questions[q["id"]]
         questions[qid] = {"id": qid, "from": sender, "to": to, "text": attribution + text, "short": short, "pane": pane, "dialog": dialog, "state": "raised",
-                          **({"attribution": attribution} if attribution else {}),
+                          **({"attribution": attribution} if attribution else {}), **({"provider": provider} if provider else {}),
                           "answer": "", "created": utc(), "updated": utc(), "told": time.time(), "times": 1, **written_in(sender)}
         return questions[qid]
 
@@ -3751,6 +3952,8 @@ def question_message(q: dict) -> dict:
     if q["pane"]:
         how = (f"it is stuck on a dialog in pane {q['pane']}. Answer it there, or if it is Claude Code from here: agent-bus answer "
                f"{q['id']} --from {q['to']} \"...\" ; for a request for permission with --close, which is a no: the bus never says yes")
+        if q.get("provider") == "codex":
+            how = f"it is stuck on a Codex dialog in pane {q['pane']}. Answer it there"
         if q["short"]:
             how += f". More of its text: agent-bus question {q['id']}"
     else:
@@ -3759,7 +3962,7 @@ def question_message(q: dict) -> dict:
     attribution = q.get("attribution", "") if not q["short"] else ""
     body = attribution + clip(body.removeprefix(attribution), MAX_LETTER_TEXT)
     return {"to": q["to"], "sender": q["from"], "topic": q["id"], "text": f"question {q['id']} ({how}): {body}",
-            "project": q.get("project")}
+            "project": q.get("project"), **({"urgent": True} if q.get("provider") == "codex" else {})}
 
 
 def used_hint(q: dict) -> str:
@@ -3938,9 +4141,15 @@ def answer_dialog(q: dict, sender: str, text: str, close: bool) -> None:
 
 def cmd_answer(args) -> None:
     _, sender, by = who_signs(args.sender)
-    text = by + letter_text(read_text(args.text))
+    said = letter_text(read_text(args.text))
+    if TASK_ID.fullmatch(args.id) and not args.close:
+        return cmd_task_update(argparse.Namespace(id=args.id, sender=args.sender, status="open", answer=said, owner=None,
+                                                 files=None, after=None, until=None, yes=None, partner=None, pri=None, note=None))
+    text = by + said
     q = read_local("questions.json").get(args.id)
     if q and q["dialog"] and q["state"] in UNANSWERED:
+        if q.get("provider") == "codex":
+            sys.exit(f"answer {args.id} in pane {q['pane']}")
         return answer_dialog(q, sender, text, args.close)
     if args.close:
         sys.exit(f"{args.id} is no dialog that is open: --close is only for a request for permission")
@@ -4040,18 +4249,41 @@ def cmd_wait(args) -> None:
           + (" , then start this wait again in the background" if wakes else ""))
 
 
-def dialog_text(screen: str) -> tuple[str, str, str]:
+def dialog_text(screen: str, provider: str = "") -> tuple[str, str, str]:
     """What an open dialog says, from the line above it down to its last choice; a person's draft may stand where it was.
     Second, the same with only the first line of a long command, or "": mail lies in the bus folder, and a command may hold a secret.
     Third, what it asks, to know it again: without the choices, which change while somebody moves through them, and without spaces
     and line ends, which change with the width of the pane."""
     raw = [ANSI.sub("", row).replace("\xa0", " ") for row in screen.splitlines()]  # lines of the dialog itself start at the left edge
     rows = [row.strip() for row in raw]
+    if provider == "codex":
+        question = next((i for i in reversed(range(len(rows))) if re.match(r"^Question \d+/\d+\b", rows[i])), None)
+        if question is not None and any(re.search(r"\bto submit (answer|all)\b", row, re.I) for row in rows[question + 1:]):
+            # Only the question paragraph: options and the person's draft can follow it in the same panel.
+            prompt = []
+            for row in rows[question + 1:]:
+                if not row or row.startswith(("❯", "›", "─")) or re.match(r"\d+\. |.*\bto submit (answer|all)\b", row):
+                    if prompt or row:
+                        break
+                    continue
+                prompt.append(row)
+            if prompt:
+                text = clip(clean(" ".join(prompt)), 1200)
+                return text, "", re.sub(r"\s", "", text)
     first = max((i for i, row in enumerate(rows) if re.match(r"([❯›] ?)?1\. ", row)), default=len(rows))
-    last = max((i for i in range(first, len(rows)) if re.search("esc to cancel", " ".join(rows[i:]), re.I)), default=None)
+    footer = r"(?:to confirm.*to cancel|esc to cancel)" if provider == "codex" else "esc to cancel"
+    last = max((i for i in range(first, len(rows)) if re.search(footer, " ".join(rows[i:]), re.I)), default=None)
     if last is None:  # no dialog, or none that is known: other text on the screen is nobody's business
         return "its text could not be read", "", ""
     top = max((i for i in range(first) if raw[i].startswith("───")), default=max(first - 12, 0) - 1)
+    if provider == "codex":
+        # Codex panels need no rule above the heading. Only read from a recognised dialog heading.
+        heads = [i for i in range(first) if re.match(
+            r"^(Would you like to (run|send|make|grant)\b|Do you want to approve network access\b|"
+            r"Codex cannot display this form from\b)", rows[i], re.I)]
+        if not heads:
+            return "its text could not be read", "", ""
+        top = heads[-1] - 1
     end = next((i for i in range(first, last) if raw[i].startswith("───")), last)
     fences = [i for i in range(top + 1, first) if raw[i].startswith("╌")]  # Claude draws one above and one below a command
     dollar = [i for i in range(top + 1, first) if rows[i].startswith("$ ")]
@@ -4084,9 +4316,12 @@ class StuckWatch:
                 seen, mine = herdr.get(pane) or {}, [q for q in raised if q["from"] == name]
                 session, dialog, text, short = (seen.get("agent_session") or {}).get("value"), None, "", ""
                 if seen.get("agent_status") == "blocked" and not other_agent(name, seen) and not person_chats_in(quiet, pane, session, seen.get("silence_session")):
-                    text, short, asks = dialog_text(ask_herdr("pane", "read", pane, "--source", "visible", "--format", "ansi").stdout)
+                    provider = seen.get("agent", "")
+                    text, short, asks = dialog_text(ask_herdr("pane", "read", pane, "--source", "visible", "--format", "ansi").stdout, provider)
                     dialog = [pane, session, seen.get("state_change_seq")]  # this stays the same when one dialog follows another
                     dialog.append(asks or next((q["dialog"][3] for q in mine if q["dialog"][:3] == dialog), ""))
+                    if provider == "codex" and not dialog[-1]:
+                        dialog = None
                 steady = self.before.get(name) == dialog  # seen twice: one look may catch a screen that is half drawn
                 for q in mine:
                     if steady and q["dialog"] != dialog:
@@ -4100,22 +4335,22 @@ class StuckWatch:
                                     f"closed, and its text was not sent: agent-bus send --to {name} \"...\"", topic=q["id"])
                         if q["state"] != "closed":
                             out.append((name, f"RAISED: {q['id']} is closed, its dialog is gone"))
-                if dialog and steady and not any(q["dialog"] == dialog for q in mine):
-                    out.append((name, self.raise_it(name, pane, dialog, text, short)))
+                if dialog and (steady or seen.get("agent") == "codex") and not any(q["dialog"] == dialog for q in mine):
+                    out.append((name, self.raise_it(name, pane, dialog, text, short, seen.get("agent", ""))))
                 self.before[name] = dialog
             except Exception as e:  # one agent's bad config or file must not hide the others' dialogs
                 out.append((name, f"FAILED to look for a dialog: {type(e).__name__}: {e}"))
         return out + self.repeat()
 
     @staticmethod
-    def raise_it(name: str, pane: str, dialog: list, text: str, short: str) -> str:
+    def raise_it(name: str, pane: str, dialog: list, text: str, short: str, provider: str = "") -> str:
         to = orchestrator_of(name)
         if not to:
             return "STUCK: a dialog is open in its pane, but its group has no orchestrator: agent-bus join NAME --leads GROUP"
         old = next((q["id"] for q in reversed(open_questions()) if q["from"] == name and q["state"] == "answered" and q.get("asks") == dialog[3]), "")
         if old:
             text, short = (f"asked again, {old} was answered but not marked as used: {said}" if said else "" for said in (text, short))
-        q = new_question(name, to, text, pane, dialog, short)
+        q = new_question(name, to, text, pane, dialog, short, provider=provider if provider == "codex" else "")
         return f"RAISED: {q['id']}: {deliver(**question_message(q))}" if q else "STUCK: its dialog was raised already"
 
     @staticmethod
@@ -5417,7 +5652,10 @@ def now_rows(group: str | None) -> tuple[list[dict], list[str]]:
     chats = read_local("local.json").get("codex", {})
     by_pane = {r["pane"]: r for r in swarm or [] if r.get("pane")}
     by_name = {r["name"]: r for r in swarm or [] if r.get("name")}
-    tasks = list(board_load()["tasks"].values())
+    board = board_load()
+    tasks = [with_waits(task, board["tasks"]) for task in task_rows(board["tasks"])]
+    pending = standstill_pending(board)
+    pending = standstill_unread(pending, standstill_receipts(pending))
     rows = []
     for name in agents_in(group):
         pane = agents.get(name, {}).get("pane")
@@ -5428,8 +5666,13 @@ def now_rows(group: str | None) -> tuple[list[dict], list[str]]:
         seen = view_activity(name, location, herdr or {}, tree)
         state = seen.get("agent_status") or ("?" if herdr is None else "no pane")
         mine = [t for t in tasks if t["owner"] == name and t["status"] in LIVE]
+        main = main_task(mine)
+        waits = agent_waits(name, mine)
+        standing = ("working" if state == "working" or main and main["status"] == "doing" else
+                    "waiting" if state == "blocked" or waits and not main else "free")
         rows.append({"name": name, "pane": pane, "state": state, "context_pct": member.get("pct"), "usd": member.get("ours"),
-                     "unread": len(unread(name)), "main": main_task(mine), "open_tasks": len(mine),
+                     "unread": len(unread(name)), "main": main, "open_tasks": len(mine), "standing": standing,
+                     "waits": waits, "standstill_unread": len(pending.get(name, {})),
                      "doing": (member.get("tool") or "") if state == "working" else ""})
     missing = [text for gone, text in ((herdr is None and any(r["pane"] and r["state"] == "?" for r in rows),
                                        "herdr did not answer: some pane states are unknown"),
@@ -5445,7 +5688,15 @@ def now_view(args) -> str:
         return json.dumps({"agents": rows, "pinger": pinger_line(), "missing": missing, **({"queued": queue_rows} if queue_rows else {})},
                           indent=1, ensure_ascii=False)
     billed = any(r["usd"] for r in rows)  # on a subscription every cost is 0: no column then
-    out = [f"{'AGENT':14} {'STATE':8} {'CTX':>4} {'COST ' if billed else '':>{8 * billed}}{'UNREAD':>6}  {'MAIN TASK':52} DOING"]
+    waiting = [r for r in rows if r["standing"] == "waiting"]
+    who = ", ".join(f"{r['name']} for " + (", ".join(dict.fromkeys(name for wait in r["waits"] for name in wait["for"]))
+                                          or "a dialog") for r in waiting)
+    summary = (f"{sum(r['standing'] == 'working' for r in rows)} working, {len(waiting)} waiting"
+               f"{f' ({who})' if who else ''}, {sum(r['standing'] == 'free' for r in rows)} free")
+    pending = [f"{r['name']} ({r['standstill_unread']})" for r in rows if r["standstill_unread"]]
+    out = [summary, f"{'AGENT':14} {'STATE':8} {'CTX':>4} {'COST ' if billed else '':>{8 * billed}}{'UNREAD':>6}  {'MAIN TASK':52} DOING"]
+    if pending:
+        out.insert(1, "Wait or idle notice unread: " + ", ".join(pending))
     for r in rows:
         t = r["main"]
         task = f"{t['id']} {t['pri']} {t['status']} {t['title']}" if t else f"none ({r['open_tasks']} blocked)" if r["open_tasks"] else "none"
@@ -5796,6 +6047,14 @@ def is_answer(row: dict) -> bool:
     return said.get("role") == "assistant" or said.get("type") == "reasoning" or tool_call(said)
 
 
+def queue_idle_since(memory: dict, stretch: list) -> float | None:
+    """The start of the same verified idle interval, including pinger records from before this field."""
+    if "queue_idle" not in memory:
+        return memory.get("idle_since") if memory.get("stretch") == stretch else None
+    idle = memory["queue_idle"]
+    return idle[1] if idle and idle[0] == stretch else None
+
+
 class Pinger:
     """One pass decides for each agent whether to remind it, and says why not. Its memory per agent is <name>/ping.json:
     since when it has been idle or gone, and per task how often it was pinged about it as it stands. A dry run keeps it in RAM."""
@@ -5830,7 +6089,8 @@ class Pinger:
                 out.append((name, f"FAILED: {type(e).__name__}: {e}"))
         if self.queues:
             out.extend(self.give_work(cfg))
-            out.extend(self.tell_empty_groups(cfg))
+        if any(board.get(k) for k in ("standstill", "standstill_unread")) or read_local("local.json").get("orchestrators"):
+            out.extend(self.tell_standstill(cfg, board))
         return out
 
     def queue_problem(self, name: str, pane: str | None, seen: dict, stretch: list, ask_swarm) -> str:
@@ -5901,49 +6161,28 @@ class Pinger:
                 break
         return out
 
-    def tell_empty_groups(self, cfg: dict) -> list[tuple[str, str]]:
-        """Keep the notice and its once-per-agent record together under the board lock."""
-        if not self.free:
-            return []
-        leads = read_local("local.json").get("orchestrators", {})
+    def tell_standstill(self, cfg: dict, snapshot: dict) -> list[tuple[str, str]]:
+        def idle_agents(board):
+            tasks = board["tasks"]
+            working = {t["owner"] for t in task_rows(tasks) if t["status"] in ("open", "doing") and not t.get("owner_group")}
+            return {name: queue_idle_since(self.memory[name], stretch) for name, (_, stretch) in self.free.items()
+                    if name not in working and not next_task(name, cfg, tasks) and not queue_mail_waits(name)}
 
-        def proposed(board: dict) -> tuple[dict, list[dict]]:
-            previous = board.get("empty_queues")
-            notified = dict(previous) if isinstance(previous, dict) else {}
-            tasks, messages = board["tasks"], []
-            for group, members in task_groups(cfg).items():
-                lead = queue_lead(group, leads)
-                if (group not in self.queues or not BELL_NAME.fullmatch(group) or group in cfg["agents"]
-                        or not isinstance(lead, str) or lead not in cfg["agents"] or not BELL_NAME.fullmatch(lead)):
-                    continue
-                already = notified.get(group)
-                sent = already if isinstance(already, list) else []
-                free = [name for name in dict.fromkeys(members) if name != lead and name in self.free and name not in sent and BELL_NAME.fullmatch(name)
-                        and not next_task(name, cfg, tasks) and not queue_mail_waits(name)
-                        and not main_task([t for t in task_rows(tasks) if not t.get("owner_group") and t["owner"] == name])]
-                if free:
-                    notified[group] = [*sent, *free]
-                    text = f"{len(free)} idle, nothing open for them: {', '.join(free)}"
-                    if held := next((t for t in sorted(task_rows(tasks), key=board_order) if t["status"] == "open"
-                                     and not t.get("owner_group") and t["owner"] in members and t["owner"] not in free), None):
-                        text += f". {held['id']} is still open with {held['owner']}. To offer it: agent-bus task update {held['id']} --owner {group} --brief FILE"
-                    messages.append({"to": lead, "sender": PINGER, "topic": group, "direct": False, "text": text})
-            return notified, messages
-
+        run = secrets.token_hex(6)
         if self.dry:
-            _, messages = proposed(board_load())
-            return [(m["to"], f"WOULD TELL {m['text']}") for m in messages]
-        before = board_load()
-        notified, messages = proposed(before)
-        if not messages and notified == before.get("empty_queues", {}):
-            return []
+            board = board_load()
+            return [(m["to"], f"WOULD TELL {m['text']}") for m in standstill_letters(board, run, idle_agents(board))]
+        received = standstill_receipts(standstill_pending(snapshot))
         with board_change() as board:
-            notified, messages = proposed(board)
-            board["empty_queues"] = notified
-            kept = keep_notices(board, messages, secrets.token_hex(6))
+            kept = standstill_letters(board, run, idle_agents(board), received=received)
+            pending = standstill_pending(board)
         with contextlib.redirect_stdout(io.StringIO()):
             deliver_each(kept)
-        return [(m["to"], f"TOLD {m['text']}") for m in messages]
+        fresh = {m["to"] for m in kept}
+        for to in pending.keys() - fresh:
+            if any(row.get("once") in pending[to] for row in unread(to)):
+                ring(to, True, repeat=True)
+        return [(m["to"], f"TOLD {m['text']}") for m in kept]
 
     def activity(self, name: str, agent: dict, herdr: dict, tree, *, for_queue: bool = False) -> tuple[str | None, dict]:
         pane = agent.get("pane")
@@ -6014,11 +6253,16 @@ class Pinger:
             return None
         return [pane, session, "hung", sign] if pane else [None, session, "hung", sign, seen["state_change_seq"]]
 
-    def observe(self, name: str, mine: list[dict], task: dict | None, stretch: list | None) -> dict:
+    def observe(self, name: str, mine: list[dict], task: dict | None, stretch: list | None, free_stretch: list | None = None) -> dict:
         """Update and store what is known of the agent. Runs on every pass, whatever decide() then says."""
         mem = self.memory.get(name) or ping_memory(name)
+        was_free = queue_idle_since(mem, free_stretch) if free_stretch else None
         if stretch != mem.get("stretch"):
             mem = {**mem, "stretch": stretch, "idle_since": time.time() if stretch else None}
+        if free_stretch:
+            mem["queue_idle"] = [free_stretch, was_free if was_free is not None else time.time()]
+        elif "queue_idle" in mem:
+            mem["queue_idle"] = None
         # Pings are counted per task, so a detour to another task does not start the count again.
         live = {t["id"]: t["updated"] for t in mine if t["status"] in LIVE}
         mem["tasks"] = {i: m for i, m in (mem.get("tasks") or {}).items() if live.get(i) == m["updated"]}
@@ -6055,12 +6299,14 @@ class Pinger:
         agent = cfg["agents"][name]
         mine = [t for t in tasks if t["owner"] == name and not t.get("owner_group")]
         task = main_task(mine)
-        waiting_for_work = not task and bool(self.queues) and any(name in members for group, members in task_groups(cfg).items() if group in self.queues)
+        waiting_for_work = not task and (orchestrator_of(name) or any(
+            name in members for group, members in task_groups(cfg).items() if group in self.queues))
         pane, seen = self.activity(name, agent, herdr or {}, tree, for_queue=waiting_for_work)
         if pane and herdr is None:
             return "skip: herdr did not answer"  # leave the pane observation untouched
-        stretch = self.queue_stretch(name, pane, seen, tree) if waiting_for_work else self.stretch(pane, seen)
-        mem = self.observe(name, mine, task, stretch)
+        free_stretch = self.queue_stretch(name, pane, seen, tree) if waiting_for_work else None
+        stretch = self.stretch(pane, seen)
+        mem = self.observe(name, mine, task, stretch, free_stretch)
         now_s = time.time()
 
         if agent.get("ping") is False:
@@ -6068,9 +6314,9 @@ class Pinger:
         if silent := self.report_silence(name, task, mem, seen, stretch or self.hung(name, pane, seen)):
             return silent
         if not task:
-            if (waiting_for_work and stretch and now_s - mem["idle_since"] >= QUEUE_IDLE_S
-                    and not self.queue_problem(name, pane, seen, stretch, ask_swarm)):
-                self.free[name] = pane, stretch
+            if (free_stretch and now_s - queue_idle_since(mem, free_stretch) >= QUEUE_IDLE_S
+                    and not self.queue_problem(name, pane, seen, free_stretch, ask_swarm)):
+                self.free[name] = pane, free_stretch
             return "skip: no open or doing task"
         about = mem["tasks"][task["id"]]
         if about["told"]:
@@ -6230,8 +6476,8 @@ class Pinger:
 
     def ping(self, name: str, task: dict, mem: dict) -> str:
         about = mem["tasks"][task["id"]]
-        notice = (f"{task['id']} {task['pri']} is your main task and you are idle: {task['title']}. "
-                  "Continue it, or set it: done, or blocked with a note.")
+        hold = "blocked with --after T4 or --on NAME --note WHY" if orchestrator_of(name) else "blocked with a note"
+        notice = f"{task['id']} {task['pri']} is your main task and you are idle: {task['title']}. Continue it, or set it: done, or {hold}."
         if not self.dry and claude_mail_route(name, for_delivery=True):
             return claude_mail_ping(name, task, about, mem["stretch"], notice)
         session_only = mem["stretch"][0] is None
@@ -6299,7 +6545,7 @@ def offer_queued(groups: list[str], sender: str) -> None:
             if not stretch or seen.get("agent_status") not in ("idle", "done"):
                 continue
             mem = ping_memory(name)
-            since = mem.get("idle_since") if mem.get("stretch") == stretch else None
+            since = queue_idle_since(mem, stretch)
             if since is None:
                 sign = last_sign(seen.get("agent"), stretch[1])
                 since = seconds(sign) if sign else None
@@ -8275,6 +8521,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--owner")
     p.add_argument("--brief", metavar="FILE|-", help="replace the instructions")
     p.add_argument("--after", metavar="IDS|none", help="wait until these tasks are done; none: wait no longer")
+    p.add_argument("--on", metavar="NAME", help="block on this agent with --status blocked and --note")
     p.add_argument("--with", dest="partner", metavar="ID|none", help="it is one problem with this task: tell both agents about each other; none: not any more")
     p.add_argument("--files", metavar="PATHS|none", help="the files and folders it holds from now on, in place of those before")
     p.add_argument("--note")

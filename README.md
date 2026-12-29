@@ -81,7 +81,13 @@ Running it again shows the task already in progress. The brief is saved with the
 After two minutes of verified idle time, the bus can offer a task in the group's configured order. This gives an agent
 time to finish a handoff or start its next turn. It checks when work enters the queue and again on `ping --watch`.
 The group lead can claim work with `task next`. Tasks added with `--no-bell` wait for an agent to claim them.
-For a group that has used the queue, the lead hears once about each idle member until that member gets work again.
+An agent that stops says what it waits for, and whoever it waits for hears it. An agent with nothing to do is never forgotten.
+
+Use `task update T3 --status blocked --after T4` to wait for another task, or `--on NAME --note "Say READY"`
+to wait for an agent. That agent can release the wait with `answer T3 READY` or `task update T3 --status open`.
+The lead can also release it. A waiting agent can take other work and finish it before returning to the reopened task.
+With `ping --watch` running, the lead hears about idle agents after two minutes, even in groups without a queue.
+The bus repeats unread alerts and shows who is waiting and who still has a notice to read in `agent-bus now`.
 Agents can take work with `task next` even without Herdr or a running pinger.
 
 Two agents that run the tests at the same moment take each other's port or database, and look for a bug that is not there.

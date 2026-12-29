@@ -76,6 +76,24 @@ class LiveCodex(SessionBus):
         self.assertIn("into its Codex turn", self.send("--urgent"))
         self.assertEqual(len(self.starts), 2)
 
+    def test_a_busy_pane_less_lead_reads_a_wait_before_its_turn_finishes(self):
+        self.command("join", "b", "--leads", "team")
+        self.command("task", "add", "--owner", "b", "--from", "b", "--pri", "P1", "--no-bell", "review T2")
+        self.command("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", "--no-bell", "finish")
+        self.event("task_started", "reviewing")
+        self.bus["STEER_ORDINARY"] = False
+        self.bus["ring_pane"] = Mock(side_effect=AssertionError("used a pane to reach a pane-less lead"))
+        self.command("task", "update", "T2", "--from", "a", "--after", "T1")
+        self.assertEqual(self.state, "active")
+        self.assertTrue(self.seen, "the lead must receive an in-turn bell")
+        self.assertEqual(self.queue, [], "delivery cannot wait for turn end")
+        prior = self.bus["cursor"]("b")
+        read = self.command("read", "--me", "b")
+        self.assertIn("T2", read)
+        self.assertIn("T1", read)
+        self.assertGreater(self.bus["cursor"]("b"), prior)
+        self.assertEqual(self.state, "active")
+
     def test_private_urgent_reaches_the_pane_before_the_queue(self):
         with self.bus["config_change"]() as cfg:
             cfg["agents"]["b"]["pane"] = "w1:p2"
