@@ -3311,7 +3311,7 @@ def set_status(task: dict, new: str, tasks: dict) -> str:
     return f"{old} -> {state(task)}"
 
 
-def wait_releasers(task: dict, tasks: dict) -> set[str]:
+def wait_holders(task: dict, tasks: dict) -> set[str]:
     people = {tasks[i]["owner"] for i in unfinished(task, tasks)}
     on = task.get("wait_on")
     if isinstance(on, str) and BELL_NAME.fullmatch(on):
@@ -3328,11 +3328,12 @@ def update_wait(task: dict, args, tasks: dict, signed: str, lead: str | None) ->
         known_agent(on)
         if on == task["owner"] or on == args.owner:
             sys.exit("name another agent with --on")
-    if (lead or task.get("wait_on")) and task["status"] == "blocked" and wait_releasers(task, tasks):
+    if (lead or task.get("wait_on")) and task["status"] == "blocked" and wait_holders(task, tasks):
         releases = args.status not in (None, "blocked")
         replaces = args.after is not None or on is not None
-        if (releases or replaces) and signed not in {lead, *wait_releasers(task, tasks)}:
-            sys.exit(f"only the agent it waits for{f' or {lead}' if lead else ''} can release {task['id']}")
+        if (releases or replaces) and signed not in {lead, task.get("wait_on")}:
+            who = f"only {lead}" if unfinished(task, tasks) else f"only the agent it waits for{f' or {lead}' if lead else ''}"
+            sys.exit(f"{who} can release {task['id']}")
         if args.after is not None and args.status != "open" and not any(
                 tasks[i]["status"] != "done" for i in after_ids(args.after, task["id"], tasks)):
             sys.exit(f"release {task['id']} with --status open")
@@ -3406,7 +3407,7 @@ def standstill_letters(board: dict, run: str, idle: dict | None = None, opened: 
         candidates[key] = previous_entry
         count = previous_entry["count"]
         if not count or delays and now - previous_entry["last"] >= delays[min(count - 1, len(delays) - 1)]:
-            grouped.setdefault((to, lead), []).append((line, previous_entry))
+            grouped.setdefault((to, lead), []).append((key, line, previous_entry))
 
     tasks = board["tasks"]
     for task in task_rows(tasks):
@@ -3422,7 +3423,7 @@ def standstill_letters(board: dict, run: str, idle: dict | None = None, opened: 
             continue
         about = f"{tid}, {clip(clean(task['title']), 140)}"
         since = wait_started(task)
-        recipients = wait_releasers(task, tasks) & agents.keys()
+        recipients = wait_holders(task, tasks) & agents.keys()
         if waiting:
             for to in sorted(recipients - {lead}):
                 prepare("wait", tid, to, False, f"{who} waits for you: {about}" + (f" — {note}" if note else ""), since, WAIT_REMINDERS)
@@ -3456,13 +3457,28 @@ def standstill_letters(board: dict, run: str, idle: dict | None = None, opened: 
     unread_notices = standstill_unread(standstill_pending(board), received or {})
     pending = {name: letters for name, letters in unread_notices.items() if name in agents}
 
+    queued = board.get("standstill_lead_queue")
+    queued = {to: lines for to, lines in queued.items() if to in agents and isinstance(lines, dict)} if isinstance(queued, dict) else {}
+    for to in queued:
+        grouped.setdefault((to, True), [])
     for (to, lead), lines in grouped.items():
         if lead and to in lead_times:
+            for key, line, entry in lines:
+                # A wait that ends between passes still happened. Only its first notice needs to outlive it.
+                if key.startswith("wait:") and not entry["count"]:
+                    queued.setdefault(to, {})[key] = line
             continue
-        for _, entry in lines:
+        text = {key: line for key, line, _ in lines}
+        if lead:
+            for key, line in queued.pop(to, {}).items():
+                if isinstance(line, str):
+                    text.setdefault(key, clean(line) + (" (wait ended)" if key not in candidates else ""))
+        if not text:
+            continue
+        for _, _, entry in lines:
             entry.update(last=now, count=entry["count"] + 1)
         topic = "STANDING WORK" if lead else "TASK WAIT"
-        kept = keep_notices(board, [{"to": to, "sender": PINGER, "text": "\n".join(line for line, _ in lines),
+        kept = keep_notices(board, [{"to": to, "sender": PINGER, "text": "\n".join(text.values()),
                                      "topic": topic, "urgent": True}], run)
         after = 0
         with contextlib.suppress(OSError, ValueError):
@@ -3471,7 +3487,7 @@ def standstill_letters(board: dict, run: str, idle: dict | None = None, opened: 
         if lead:
             lead_times[to] = now
         messages.extend(kept)
-    for key, value in (("last_standstill_letter", lead_times), ("standstill_unread", pending)):
+    for key, value in (("last_standstill_letter", lead_times), ("standstill_unread", pending), ("standstill_lead_queue", queued)):
         if value:
             board[key] = value
         else:
@@ -5662,6 +5678,9 @@ def now_rows(group: str | None) -> tuple[list[dict], list[str]]:
     tasks = [with_waits(task, board["tasks"]) for task in task_rows(board["tasks"])]
     pending = standstill_pending(board)
     pending = standstill_unread(pending, standstill_receipts(pending))
+    awaiting = board.get("standstill_lead_queue")
+    if not isinstance(awaiting, dict):
+        awaiting = {}
     rows = []
     for name in agents_in(group):
         pane = agents.get(name, {}).get("pane")
@@ -5679,6 +5698,7 @@ def now_rows(group: str | None) -> tuple[list[dict], list[str]]:
         rows.append({"name": name, "pane": pane, "state": state, "context_pct": member.get("pct"), "usd": member.get("ours"),
                      "unread": len(unread(name)), "main": main, "open_tasks": len(mine), "standing": standing,
                      "waits": waits, "standstill_unread": len(pending.get(name, {})),
+                     "standstill_queued": len(queued) if isinstance(queued := awaiting.get(name), dict) else 0,
                      "doing": (member.get("tool") or "") if state == "working" else ""})
     missing = [text for gone, text in ((herdr is None and any(r["pane"] and r["state"] == "?" for r in rows),
                                        "herdr did not answer: some pane states are unknown"),
@@ -5700,7 +5720,10 @@ def now_view(args) -> str:
     summary = (f"{sum(r['standing'] == 'working' for r in rows)} working, {len(waiting)} waiting"
                f"{f' ({who})' if who else ''}, {sum(r['standing'] == 'free' for r in rows)} free")
     pending = [f"{r['name']} ({r['standstill_unread']})" for r in rows if r["standstill_unread"]]
+    awaiting = [f"{r['name']} ({r['standstill_queued']})" for r in rows if r["standstill_queued"]]
     out = [summary, f"{'AGENT':14} {'STATE':8} {'CTX':>4} {'COST ' if billed else '':>{8 * billed}}{'UNREAD':>6}  {'MAIN TASK':52} DOING"]
+    if awaiting:
+        out.insert(1, "Wait notice awaiting dispatch: " + ", ".join(awaiting))
     if pending:
         out.insert(1, "Wait or idle notice unread: " + ", ".join(pending))
     for r in rows:
@@ -6095,7 +6118,7 @@ class Pinger:
                 out.append((name, f"FAILED: {type(e).__name__}: {e}"))
         if self.queues:
             out.extend(self.give_work(cfg))
-        if any(board.get(k) for k in ("standstill", "standstill_unread")) or read_local("local.json").get("orchestrators"):
+        if any(board.get(k) for k in ("standstill", "standstill_unread", "standstill_lead_queue")) or read_local("local.json").get("orchestrators"):
             out.extend(self.tell_standstill(cfg, board))
         return out
 

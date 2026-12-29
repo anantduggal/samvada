@@ -424,6 +424,36 @@ print(bus.Pinger("g", False).run())
         self.ok("read", "--me", "boss")
         self.assertNotIn("notice unread", self.ok("now"))
 
+    def test_a_dependency_owner_cannot_skip_other_dependencies(self):
+        self.ok("join", "boss", "--leads", "g")
+        for owner in ("b", "boss"):
+            self.ok("task", "add", "--owner", owner, "--from", owner, "--pri", "P1", f"work for {owner}")
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", "--after", "T1,T2", "finish")
+        self.assertNotEqual(self.run_bus("task", "update", "T3", "--from", "b", "--status", "open").returncode, 0)
+        self.assertEqual(self.tasks()["T3"]["after"], ["T1", "T2"])
+        self.ok("task", "update", "T1", "--from", "b", "--status", "done")
+        self.assertEqual(self.tasks()["T3"]["status"], "blocked")
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", "--after", "T2", "can go early")
+        self.ok("task", "update", "T4", "--from", "boss", "--status", "open")
+        self.assertEqual(self.tasks()["T4"]["after"], [])
+        self.ok("task", "update", "T2", "--from", "boss", "--status", "done")
+        self.assertEqual(self.tasks()["T3"]["status"], "open")
+
+    def test_lead_batch_keeps_a_wait_that_ends_before_dispatch(self):
+        self.ok("join", "boss", "--leads", "g")
+        for title in ("first review", "second review"):
+            self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", title)
+        for tid in ("T1", "T2"):
+            self.ok("task", "update", tid, "--from", "a", "--status", "blocked", "--on", "b", "--note", "review")
+        self.ok("task", "update", "T2", "--from", "b", "--status", "open")
+        self.assertEqual(len(self.inbox("boss")), 1)
+        self.assertIn("Wait notice awaiting dispatch: boss (1)", self.ok("now"))
+        self.set_clock(self.now + 60)
+        self.ok("ping", "--to", "g")
+        self.assertEqual(len(self.inbox("boss")), 2)
+        self.assertIn("T2", self.inbox("boss")[-1]["text"])
+        self.assertIn("wait ended", self.inbox("boss")[-1]["text"])
+
     def test_status_shows_a_legacy_wait_even_without_a_queue(self):
         self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", "review")
         self.ok("task", "update", "T1", "--from", "a", "--status", "blocked", "--note", "old manual hold")
