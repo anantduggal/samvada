@@ -319,6 +319,36 @@ class Questions(Asking):
         self.python("w = m.StuckWatch('b'); [w.look() for _ in range(3)]")
         self.assertEqual(len(self.inbox("boss")), 1, "it raises only for the agents it was started for")
 
+    def test_a_codex_dialog_reaches_the_lead_once_without_a_keypress(self):
+        self.block()
+        self.state["agents"][0]["agent"] = "codex"
+        self.state["screens"]["w1:p1"] = (
+            "my draft has nothing to do with the dialog\n"
+            "  Would you like to run the following command?\n\n"
+            "  $ touch made-file\n\n"
+            "› 1. Yes, proceed (y)\n"
+            "  2. No, and tell Codex what to do differently (esc)\n\n"
+            "  Press enter to confirm or esc to cancel"
+        )
+        self.save()
+        self.python("w = m.StuckWatch('g'); [w.look() for _ in range(3)]")
+        mail = self.inbox("boss")
+        self.assertEqual(len(mail), 1)
+        self.assertIn("touch made-file", mail[0]["text"])
+        self.assertIn("pane w1:p1", mail[0]["text"])
+        self.assertNotIn("my draft", mail[0]["text"])
+        self.assertNotEqual(self.run_bus("answer", "Q1", "--from", "boss", "--close", "no").returncode, 0)
+        self.assertEqual(self.bells(), [])
+
+    def test_a_codex_question_sends_its_prompt_without_the_draft(self):
+        self.block("Question 1/1 (1 unanswered)\nWhich format works for you?\n\n› my unsent answer\n"
+                   "enter to submit answer | esc to interrupt", agent="codex")
+        self.python("m.StuckWatch('g').look()")
+        mail, = self.inbox("boss")
+        self.assertIn("Which format works for you?", mail["text"])
+        self.assertNotIn("my unsent answer", mail["text"])
+        self.assertEqual(self.bells(), [])
+
     def test_what_a_dialog_says(self):
         rule = "─" * 40
         odd = PERMISSION.rsplit("touch made-file && ls -l made-file", 1)

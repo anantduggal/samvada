@@ -172,7 +172,8 @@ class Silence(Bus):
         for status in ("open", "doing", "blocked", "done"):
             self.ok("task", "add", "--owner", "a", "--pri", "P2", "--from", "b", "--no-bell", f"was {status}")
         for tid, status in (("T2", "doing"), ("T3", "blocked"), ("T4", "done")):
-            self.ok("task", "update", tid, "--status", status, "--from", "a")
+            wait = ("--on", "b", "--note", "waiting for review") if status == "blocked" else ()
+            self.ok("task", "update", tid, "--status", status, "--from", "a", *wait)
         self.ok("read", "--me", "a")
         self.ok("send", "--to", "a", "--from", "boss", "how far are you?")
         self.ok("send", "--to", "a", "--from", "b", "which port?")
@@ -535,4 +536,4 @@ cases(Silence, "an_answer_ends_it", Silence.answered,
       {"text": ("claude", "text"), "reasoning": ("codex", "reasoning"), "message": ("codex", "message"), "call": ("codex", "function_call")})
 cases(Silence, "no_second_report_when", Silence.reported_once,
       {"away": ("away",), "no_session": ("no session",), "blocked": ("blocked",), "unknown": ("unknown",),
-       "task_blocked": (("--status", "blocked"),), "task_dropped": (("--status", "dropped"),)})
+       "task_blocked": (("--status", "blocked", "--on", "b", "--note", "waiting for review"),), "task_dropped": (("--status", "dropped"),)})

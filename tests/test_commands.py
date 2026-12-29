@@ -106,7 +106,8 @@ class Commands(Bus):
                          "  <time> boss: open -> blocked; no key\n  <time> boss: asked for it\n")
         self.assertEqual(self.run_bus("task", "show", "T9").stderr, "no task T9; see agent-bus task list --all\n")
         self.ok("send", "--to", "b", "--from", "a", "--no-bell", "x")
-        self.assertEqual(self.ok("who"), "a                pane=w1:p1    bell_s=600 urgent_s=60 unread=0 tasks=2\n"
+        self.assertEqual(timeless("who"), "a                pane=w1:p1    bell_s=600 urgent_s=60 unread=0 tasks=2\n"
+                         "    T3 waits for: nobody named since <time>\n"
                          "b                pane=w1:p2    bell_s=600 urgent_s=60 unread=4 tasks=1\n"
                          "boss             pane=none     bell_s=600 urgent_s=60 unread=0 tasks=0\ngroup g: a, b\n")
 
