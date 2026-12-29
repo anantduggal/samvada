@@ -3257,7 +3257,7 @@ def cmd_task_add(args) -> None:
         elif not group:
             got_work(board, owner)
         if waits and not group and orchestrator_of(owner):
-            task["wait_since"] = utc()
+            task.update(wait_since=utc(), wait_id=run)
         board["tasks"][tid] = task
         if args.partner is not None:
             set_with(task, args.partner, board["tasks"])
@@ -3325,6 +3325,8 @@ def update_wait(task: dict, args, tasks: dict, signed: str, lead: str | None) ->
     if on and (args.status != "blocked" or args.after is not None or not args.note):
         sys.exit("--on NAME goes with --status blocked and --note WHY, without --after")
     if on:
+        if on == PERSON:
+            sys.exit("name the lead with --on when the wait needs a person's decision")
         known_agent(on)
         if on == task["owner"] or on == args.owner:
             sys.exit("name another agent with --on")
@@ -3423,15 +3425,16 @@ def standstill_letters(board: dict, run: str, idle: dict | None = None, opened: 
             continue
         about = f"{tid}, {clip(clean(task['title']), 140)}"
         since = wait_started(task)
+        occurrence = f"{tid}/{task['wait_id']}" if task.get("wait_id") else tid
         recipients = wait_holders(task, tasks) & agents.keys()
         if waiting:
             for to in sorted(recipients - {lead}):
-                prepare("wait", tid, to, False, f"{who} waits for you: {about}" + (f" — {note}" if note else ""), since, WAIT_REMINDERS)
+                prepare("wait", occurrence, to, False, f"{who} waits for you: {about}" + (f" — {note}" if note else ""), since, WAIT_REMINDERS)
         names = ", ".join(waiting) if waiting else "nobody named"
         lead_line = f"{who} waits for: {names} ({about})" + (f" — {note}" if note else "")
         if lead in recipients:
             lead_line = f"{who} waits for you: {about}" + (f" — {note}" if note else "")
-        prepare("wait", tid, lead, True, lead_line, since, WAIT_REMINDERS)
+        prepare("wait", occurrence, lead, True, lead_line, since, WAIT_REMINDERS)
 
     for name, since in (idle or {}).items():
         if lead := orchestrator_of(name):
@@ -3468,11 +3471,9 @@ def standstill_letters(board: dict, run: str, idle: dict | None = None, opened: 
                 if key.startswith("wait:") and not entry["count"]:
                     queued.setdefault(to, {})[key] = line
             continue
-        text = {key: line for key, line, _ in lines}
-        if lead:
-            for key, line in queued.pop(to, {}).items():
-                if isinstance(line, str):
-                    text.setdefault(key, clean(line) + (" (wait ended)" if key not in candidates else ""))
+        text = {key: clean(line) + (" (wait ended)" if key not in candidates else "")
+                for key, line in (queued.pop(to, {}) if lead else {}).items() if isinstance(line, str)}
+        text.update((key, line) for key, line, _ in lines)
         if not text:
             continue
         for _, _, entry in lines:
@@ -3766,8 +3767,7 @@ def cmd_task_update(args) -> str | None:
         task["updated"] = utc()
         if (lead or task.get("wait_on")) and task["status"] == "blocked" and not task.get("owner_group") and (
                 before["status"] != "blocked" or moved or task["owner"] != before["owner"]):
-            task["wait_since"] = task["updated"]
-            task["wait_note"] = clip(note, MAX_TITLE)
+            task.update(wait_since=task["updated"], wait_id=run, wait_note=clip(note, MAX_TITLE))
         told, opened = pass_on(args.id, old, board["tasks"])
         for i in opened:
             if not tasks[i].get("owner_group"):

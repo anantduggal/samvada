@@ -350,6 +350,14 @@ print(bus.Pinger("g", False).run())
         self.assertIn("--after", result.stderr)
         self.assertEqual(self.tasks()["T1"], before)
 
+    def test_a_persons_decision_waits_on_the_lead(self):
+        self.ok("join", "boss", "--leads", "g")
+        self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", "decision")
+        result = self.run_bus("task", "update", "T1", "--from", "a", "--status", "blocked", "--on", "you", "--note", "Say YES")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("name the lead", result.stderr)
+        self.assertEqual(self.tasks()["T1"]["status"], "open")
+
     def test_a_progress_letter_does_not_release_a_wait_or_prevent_other_work(self):
         self.ok("join", "boss", "--leads", "g")
         self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P0", "first review")
@@ -453,6 +461,23 @@ print(bus.Pinger("g", False).run())
         self.assertEqual(len(self.inbox("boss")), 2)
         self.assertIn("T2", self.inbox("boss")[-1]["text"])
         self.assertIn("wait ended", self.inbox("boss")[-1]["text"])
+
+    def test_lead_batch_keeps_each_wait_when_one_task_blocks_twice_in_a_second(self):
+        self.ok("join", "boss", "--leads", "g")
+        for title in ("first review", "second review"):
+            self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", title)
+        self.ok("task", "update", "T1", "--from", "a", "--status", "blocked", "--on", "b", "--note", "start batch")
+        self.ok("task", "update", "T2", "--from", "a", "--status", "blocked", "--on", "b", "--note", "review first")
+        self.ok("task", "update", "T2", "--from", "b", "--status", "open")
+        self.ok("task", "update", "T2", "--from", "a", "--status", "blocked", "--on", "boss", "--note", "decide second")
+        self.assertIn("Wait notice awaiting dispatch: boss (2)", self.ok("now"))
+        self.set_clock(self.now + 60)
+        self.ok("ping", "--to", "g")
+        self.assertEqual(len(self.inbox("boss")), 2)
+        letter = self.inbox("boss")[-1]["text"]
+        self.assertIn("review first (wait ended)", letter)
+        self.assertIn("decide second", letter)
+        self.assertNotIn("decide second (wait ended)", letter)
 
     def test_status_shows_a_legacy_wait_even_without_a_queue(self):
         self.ok("task", "add", "--owner", "a", "--from", "a", "--pri", "P1", "review")
