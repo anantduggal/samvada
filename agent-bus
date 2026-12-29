@@ -6220,7 +6220,16 @@ class Pinger:
     def activity(self, name: str, agent: dict, herdr: dict, tree, *, for_queue: bool = False) -> tuple[str | None, dict]:
         pane = agent.get("pane")
         if pane:
-            return pane, herdr.get(pane) or {}
+            seen = herdr.get(pane) or {}
+            if (for_queue and seen.get("agent") == "codex" and seen.get("agent_status") in ("idle", "done")
+                    and not seen.get("focused") and not other_agent(name, seen)):
+                session, joined = self.pane_chat(name, seen)
+                if joined and session and not person_chats_in(quiet_panes(), pane, session):
+                    with contextlib.suppress(*NO_ANSWER, AttributeError, IndexError):
+                        if codex_activity(session, tree(), turn_only=True)[0] == "working":
+                            # A pane can look idle during an open turn. Let the normal silence check inspect it.
+                            seen = {**seen, "agent_status": "working"}
+            return pane, seen
         seen = session_activity(name, herdr, tree, remember=not self.dry, allow_omitted=for_queue)
         if "state_change_seq" in seen and seen["agent_status"] != "gone":
             seen["state_change_seq"].append(cursor(name))  # a read between passes is also activity

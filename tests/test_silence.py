@@ -372,6 +372,22 @@ class Silence(Bus):
         self.look(2060)
         self.assertEqual((len(self.reports()), self.task("T1")["owner"]), (1, "boss"))
 
+    def test_an_idle_pane_cannot_hide_an_unassigned_open_codex_turn(self):
+        self.begins(100)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.123Z", time.gmtime(self.start + 120))
+        self.add(json.dumps({"timestamp": stamp, "type": "response_item", "payload": {"type": "reasoning"}}) + "\n")
+        self.look(1919)
+        self.assertEqual(self.inbox("boss"), [])
+        self.shows("blocked")
+        self.look(1921)
+        self.assertEqual(self.inbox("boss"), [])
+        self.shows("idle")
+        self.look(1922, 5000)
+        self.assertEqual(len(self.reports()), 1)
+        self.assertIn("it hangs in the middle of a turn", self.reports()[0])
+        self.assertEqual(len(self.inbox("boss")), 1)
+        self.assertEqual(json.loads((self.root / "board.json").read_text())["tasks"], {})
+
     def test_only_an_agent_at_work_hangs(self):
         self.ok("task", "add", "--owner", "a", "--pri", "P2", "--from", "b", "--no-bell", "the work")
         self.begins(100)

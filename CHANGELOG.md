@@ -45,6 +45,8 @@ What you can do now, by the day it reached `main`. These are days of changes, no
 
 ## Unreleased
 
+- A stalled Codex turn reaches the lead even when the pane shows idle and the agent has no task.
+
 - An agent that stops says what it waits for, and whoever it waits for hears it. An agent with nothing to do is never forgotten ([#81](https://github.com/anantduggal/samvada/pull/81)).
 
 - Claude Code can listen for mail after each turn with `join NAME --here --claude-hooks yes`. Mail wakes it with a Claude Code reminder, and urgent mail can also reach it after its next tool ([#80](https://github.com/anantduggal/samvada/pull/80)).
